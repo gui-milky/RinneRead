@@ -1,0 +1,120 @@
+@import "tailwindcss";
+
+@theme inline {
+  --color-canvas: var(--bg-canvas);
+  --color-surface: var(--bg-surface);
+  --color-elevated: var(--bg-elevated);
+  --color-grey-line: var(--bg-grey-line);
+  --color-subtle: var(--bg-subtle);
+  --color-border-subtle: var(--border-subtle);
+  --color-border-strong: var(--border-strong);
+  --color-ink-primary: var(--ink-primary);
+  --color-ink-secondary: var(--ink-secondary);
+  --color-ink-tertiary: var(--ink-tertiary);
+  --color-accent: var(--accent);
+  --color-accent-border: var(--accent-border);
+  --color-accent-soft: var(--accent-soft);
+  --color-accent-deep: var(--accent-deep);
+
+  --color-pastel-sakura: var(--pastel-sakura);
+  --color-pastel-sakura-deep: var(--pastel-sakura-deep);
+  --color-pastel-sakura-soft: var(--pastel-sakura-soft);
+  --color-pastel-matcha: var(--pastel-matcha);
+  --color-pastel-matcha-deep: var(--pastel-matcha-deep);
+  --color-pastel-matcha-soft: var(--pastel-matcha-soft);
+  --color-pastel-wisteria: var(--pastel-wisteria);
+  --color-pastel-wisteria-deep: var(--pastel-wisteria-deep);
+  --color-pastel-wisteria-soft: var(--pastel-wisteria-soft);
+  --color-pastel-honey: var(--pastel-honey);
+  --color-pastel-honey-deep: var(--pastel-honey-deep);
+  --color-pastel-honey-soft: var(--pastel-honey-soft);
+  --color-pastel-sky: var(--pastel-sky);
+  --color-pastel-sky-deep: var(--pastel-sky-deep);
+  --color-pastel-sky-soft: var(--pastel-sky-soft);
+
+  --font-sans: var(--rinneread-font-ui);
+  --font-title: var(--rinneread-font-title);
+
+  --spacing-page-x: var(--pad-page-x);
+  --spacing-page-y: var(--pad-page-y);
+  --spacing-modal: var(--pad-modal);
+  --spacing-card: var(--pad-card);
+  --spacing-panel: var(--pad-panel);
+  --spacing-bar-x: var(--pad-bar-x);
+  --spacing-section: var(--space-section);
+  --spacing-group: var(--space-group);
+  --spacing-field: var(--space-field);
+  --spacing-tight: var(--space-tight);
+
+  --radius-ui-card: var(--radius-card);
+  --radius-ui-control: var(--radius-control);
+}
+
+/* Legacy WebKit scrollbar fallback only where standard scrollbar-color is unsupported */
+@supports not (scrollbar-color: auto) {
+  *::-webkit-scrollbar {
+    width: 10px;
+    height: 10px;
+  }
+  *::-webkit-scrollbar-thumb {
+    background: var(--scrollbar-thumb);
+    border-radius: 6px;
+  }
+  *::-webkit-scrollbar-track {
+    background: var(--scrollbar-track);
+  }
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+  background-color: var(--bg-canvas, #F3EBDC);
+  color: var(--ink-primary);
+  font-family: var(--rinneread-font-ui);
+  -webkit-font-smoothing: antialiased;
+}
+
+.font-jp-serif {
+  font-family: var(--rinneread-font-title);
+}
+
+.font-ui {
+  font-family: var(--rinneread-font-ui);
+}
+
+/* Hide native WebKit/Chromium search cancel glyph when a custom clear button is rendered */
+.search-input-custom-clear::-webkit-search-cancel-button,
+.search-input-custom-clear::-webkit-search-decoration {
+  -webkit-appearance: none;
+  appearance: none;
+  display: none;
+}
+
+::selection {
+  background-color: var(--selection-bg);
+}
+
+/* Native <dialog> modal scroll containment (Modern Web Guidance) */
+dialog {
+  color: var(--ink-primary);
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-card);
+  padding: 0;
+  max-width: min(680px, 92vw);
+  max-height: 86vh;
+  box-shadow: var(--dialog-shadow);
+}
+
+dialog:modal {
+  overscroll-behavior: contain;
+}
+
+dialog::backdrop {
+  background: var(--dialog-backdrop);
+  backdrop-filter: blur(3px);
+  overflow: hidden;
+  overscroll-behavior: contain;
+}

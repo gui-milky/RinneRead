@@ -1,0 +1,2042 @@
+import { useCallback, useEffect, useEffectEvent, useMemo, useRef, useState } from 'react'
+import {
+  ArrowLeft,
+  ChevronDown,
+  ChevronLeft,
+  ChevronRight,
+  CircleX,
+  PanelRight,
+  List,
+  SlidersHorizontal,
+  Sparkles,
+  Search as SearchIcon,
+  Languages,
+  Plus,
+  Trash2,
+  X,
+} from 'lucide-react'
+import '@foliate/view.js'
+import { makeBook, type View as FoliateViewElement } from '@foliate/view.js'
+import { Overlayer } from '@foliate/overlayer.js'
+
+import { useNavigation } from '@/state/NavigationContext'
+import { usePreferences } from '@/state/PreferencesContext'
+import { useLibrary } from '@/state/LibraryContext'
+import { useNotes } from '@/state/NotesContext'
+import { useVocab } from '@/state/VocabContext'
+import { useDictionaryLookup } from '@/hooks/useDictionaryLookup'
+import { useReadingOverrides } from '@/hooks/useReadingOverrides'
+import { useBookReaderSession } from '@/hooks/useBookReaderSession'
+import { backend } from '@/services/backend'
+import { buildReaderStylesheet, normalizeChapterDocument } from '@/engines/jpLtrNormalizer'
+import {
+  applyAutoFurigana,
+  applyGlobalVocabHighlights,
+  cleanRangeText,
+  domPointToOffset,
+  extractChapterTextIndex,
+  extractSurroundingSentence,
+  findMarkedVocabHitAtPoint,
+  findTokenAtOffset,
+  isPointInPopoverBridge,
+  offsetsToRange,
+  resolveMarkedVocabSpans,
+  setHoveredVocabHighlight,
+  type MarkedVocabSpan,
+  type SimpleRect,
+  type TextSegment,
+} from '@/engines/highlightLayer'
+import { computeDictionaryLayout } from '@/engines/popoverPosition'
+import {
+  getNextSearchIndex,
+  getPrevSearchIndex,
+  groupSearchResultsBySection,
+  type SearchResultItem,
+} from '@/engines/readerSearch'
+import { resolveWritingMode } from '@/engines/bookAppearance'
+import { createWheelPaginator } from '@/engines/wheelPaginator'
+import { DictionaryPopover } from '@/components/dictionary/DictionaryPopover'
+import { TypographyControls } from '@/components/ui/TypographyControls'
+import { SelectionToolbar } from './SelectionToolbar'
+import { NOTE_COLORS, THEME_LIST } from '@/theme/appearance'
+import type {
+  ActiveSelection,
+  FuriganaMode,
+  GlobalVocab,
+  JpToken,
+  NoteColor,
+  TocItem,
+  WritingMode,
+} from '@/types/models'
+
+const WRITING_MODES: Array<{ id: WritingMode; label: string }> = [
+  { id: 'horizontal', label: 'Horizontal' },
+  { id: 'vertical', label: 'Vertical' },
+]
+
+const FURIGANA_MODES: Array<{ id: FuriganaMode; label: string }> = [
+  { id: 'show', label: 'Show All' },
+  { id: 'hide_known', label: 'Hide Known' },
+  { id: 'hover', label: 'Hover Only' },
+  { id: 'hide', label: 'Hide All' },
+]
+
+interface LoadedChapterMeta {
+  doc: Document
+  index: number
+  plainText: string
+  segments: TextSegment[]
+  tokens: JpToken[]
+  markedSpans: MarkedVocabSpan[]
+}
+
+type PopoverMode = 'closed' | 'vocab-hover' | 'pinned'
+
+const VOCAB_HOVER_OPEN_DELAY_MS = 150
+const VOCAB_HOVER_CLOSE_DELAY_MS = 120
+
+function resolveCaretPoint(
+  doc: Document,
+  clientX: number,
+  clientY: number
+): { node: Node; offset: number } | null {
+  const caretRange = doc.caretRangeFromPoint?.(clientX, clientY)
+  if (caretRange) {
+    return { node: caretRange.startContainer, offset: caretRange.startOffset }
+  }
+  const docWithPos = doc as Document & {
+    caretPositionFromPoint?: (x: number, y: number) => { offsetNode: Node; offset: number } | null
+  }
+  const pos = docWithPos.caretPositionFromPoint?.(clientX, clientY)
+  if (pos) {
+    return { node: pos.offsetNode, offset: pos.offset }
+  }
+  return null
+}
+
+function ClearSearchButton({
+  onClear,
+  className = '',
+}: {
+  onClear: () => void
+  className?: string
+}) {
+  return (
+    <button
+      type="button"
+      onClick={onClear}
+      aria-label="Clear search"
+      title="Clear search"
+      className={`p-0.5 rounded-full hover:opacity-80 cursor-pointer shrink-0 ${className}`.trim()}
+      style={{ color: 'var(--ink-tertiary)' }}
+    >
+      <CircleX className="w-3.5 h-3.5" />
+    </button>
+  )
+}
+
+export function ReaderStudio() {
+  const {
+    activeBookHash,
+    pendingJumpCfi,
+    clearPendingJump,
+    setWorkspace,
+  } = useNavigation()
+  const { hoverLookupEnabled } = usePreferences()
+  const { books } = useLibrary()
+  const { notes, createNote } = useNotes()
+  const { vocabList } = useVocab()
+
+  const [activeRightDrawer, setActiveRightDrawer] = useState<'none' | 'menu' | 'search'>('none')
+  const [activeSelection, setActiveSelection] = useState<ActiveSelection | null>(null)
+  const { dictLookup, dictLoading, dictPopoverAnchor, lookupWord, closeDictPopover } =
+    useDictionaryLookup()
+
+  const activeBook = useMemo(
+    () => books.find((b) => b.bookHash === activeBookHash) ?? null,
+    [books, activeBookHash]
+  )
+
+  const session = useBookReaderSession(activeBook)
+  const {
+    appearance,
+    hasAppearanceOverrides,
+    preferencesHydrated,
+    beginRestore,
+    finishRestore,
+    handleRelocate,
+    flushProgress,
+    getRestoreTargetCfi,
+    setBookTheme,
+    setBookWritingMode,
+    setBookFuriganaMode,
+    setBookAutoFurigana,
+    setBookFontFamily,
+    setBookFontSizePx,
+    setBookLineHeight,
+    setBookFlow,
+    resetBookAppearance,
+  } = session
+
+  const { readingOverrides, upsertReadingOverride, deleteReadingOverride } = useReadingOverrides(
+    activeBook?.bookHash ?? null
+  )
+
+  const toggleReaderMenu = useCallback(() => {
+    setActiveRightDrawer((drawer) => (drawer === 'menu' ? 'none' : 'menu'))
+  }, [])
+
+  const toggleSearchDrawer = useCallback(() => {
+    setActiveRightDrawer((drawer) => (drawer === 'search' ? 'none' : 'search'))
+  }, [])
+
+  const bookNotes = useMemo(
+    () => notes.filter((n) => n.bookHash === activeBookHash),
+    [notes, activeBookHash]
+  )
+
+  const vocabByLemma = useMemo(() => {
+    const map = new Map<string, GlobalVocab>()
+    for (const v of vocabList) {
+      map.set(v.lemma, v)
+    }
+    return map
+  }, [vocabList])
+
+  const viewRef = useRef<FoliateViewElement | null>(null)
+  const canvasRef = useRef<HTMLDivElement | null>(null)
+  const loadedChaptersRef = useRef<Map<number, LoadedChapterMeta>>(new Map())
+  const lastHoverTokenRef = useRef<string>('')
+  const wheelPaginatorRef = useRef(createWheelPaginator())
+
+  const popoverModeRef = useRef<PopoverMode>('closed')
+  const popoverRef = useRef<HTMLDivElement | null>(null)
+  const pointerInPopoverRef = useRef(false)
+  const vocabHoverOpenTimerRef = useRef<number | undefined>(undefined)
+  const vocabHoverCloseTimerRef = useRef<number | undefined>(undefined)
+  const activeVocabHoverKeyRef = useRef<string>('')
+  const activeVocabHoverLemmaRef = useRef<string>('')
+  const activeVocabAnchorRectRef = useRef<SimpleRect | null>(null)
+  const pendingVocabHoverKeyRef = useRef<string>('')
+  const dismissedVocabHoverKeyRef = useRef<string>('')
+  const hoveredDocRef = useRef<Document | null>(null)
+  const cursorDocRef = useRef<Document | null>(null)
+
+  const [toc, setToc] = useState<TocItem[]>([])
+  const [currentChapterLabel, setCurrentChapterLabel] = useState<string>('')
+  const [fraction, setFraction] = useState<number>(0)
+  const [menuTab, setMenuTab] = useState<'toc' | 'typography' | 'names'>('toc')
+  const [canvasSize, setCanvasSize] = useState<{ width: number; height: number }>({
+    width: 960,
+    height: 640,
+  })
+  const [searchQuery, setSearchQuery] = useState('')
+  const [activeSearchQuery, setActiveSearchQuery] = useState('')
+  const [searchResults, setSearchResults] = useState<SearchResultItem[]>([])
+  const [collapsedSearchSections, setCollapsedSearchSections] = useState<Record<string, boolean>>({})
+  const [activeSearchIndex, setActiveSearchIndex] = useState(-1)
+  const [searching, setSearching] = useState(false)
+  const searchRunIdRef = useRef(0)
+  const activeSearchIterRef = useRef<AsyncGenerator<unknown> | null>(null)
+  const searchInputRef = useRef<HTMLInputElement | null>(null)
+  const searchResultRefs = useRef<Array<HTMLButtonElement | null>>([])
+  const [overrideSurface, setOverrideSurface] = useState('')
+  const [overrideReading, setOverrideReading] = useState('')
+  const [loadingBook, setLoadingBook] = useState(false)
+  const [loadError, setLoadError] = useState<string | null>(null)
+  const [reloadNonce, setReloadNonce] = useState(0)
+
+  // Keep latest refs accessible inside iframe DOM listeners
+  const activeSelectionRef = useRef(activeSelection)
+  activeSelectionRef.current = activeSelection
+  const vocabMapRef = useRef(vocabByLemma)
+  vocabMapRef.current = vocabByLemma
+  const hoverEnabledRef = useRef(hoverLookupEnabled)
+  hoverEnabledRef.current = hoverLookupEnabled
+  const activeBookRef = useRef(activeBook)
+  activeBookRef.current = activeBook
+  const bookNotesRef = useRef(bookNotes)
+  bookNotesRef.current = bookNotes
+  const currentChapterRef = useRef(currentChapterLabel)
+  currentChapterRef.current = currentChapterLabel
+  const appearanceRef = useRef(appearance)
+  appearanceRef.current = appearance
+  const flowRef = useRef(appearance?.flow ?? 'paginated')
+  flowRef.current = appearance?.flow ?? 'paginated'
+
+  const clearVocabHoverTimers = useCallback(() => {
+    window.clearTimeout(vocabHoverOpenTimerRef.current)
+    window.clearTimeout(vocabHoverCloseTimerRef.current)
+    vocabHoverOpenTimerRef.current = undefined
+    vocabHoverCloseTimerRef.current = undefined
+    pendingVocabHoverKeyRef.current = ''
+  }, [])
+
+  const clearVocabHoverHighlight = useCallback(() => {
+    if (hoveredDocRef.current) {
+      setHoveredVocabHighlight(hoveredDocRef.current, null)
+      hoveredDocRef.current = null
+    }
+  }, [])
+
+  const setMarkedVocabCursor = useCallback((doc: Document | null, active: boolean) => {
+    if (!active || !doc) {
+      if (cursorDocRef.current?.body) {
+        cursorDocRef.current.body.style.cursor = ''
+      }
+      cursorDocRef.current = null
+      return
+    }
+    if (cursorDocRef.current && cursorDocRef.current !== doc && cursorDocRef.current.body) {
+      cursorDocRef.current.body.style.cursor = ''
+    }
+    if (doc.body && doc.body.style.cursor !== 'help') {
+      doc.body.style.cursor = 'help'
+    }
+    cursorDocRef.current = doc
+  }, [])
+
+  const isPopoverEditorFocused = useCallback(() => {
+    const active = document.activeElement
+    if (!active || !popoverRef.current) return false
+    return (
+      popoverRef.current.contains(active) &&
+      (active.tagName === 'INPUT' || active.tagName === 'TEXTAREA')
+    )
+  }, [])
+
+  const closeVocabHoverNow = useCallback(
+    (rememberDismissed = false) => {
+      clearVocabHoverTimers()
+      clearVocabHoverHighlight()
+      setMarkedVocabCursor(null, false)
+      if (rememberDismissed && activeVocabHoverKeyRef.current) {
+        dismissedVocabHoverKeyRef.current = activeVocabHoverKeyRef.current
+      }
+      activeVocabHoverKeyRef.current = ''
+      activeVocabHoverLemmaRef.current = ''
+      activeVocabAnchorRectRef.current = null
+      pointerInPopoverRef.current = false
+      popoverModeRef.current = 'closed'
+      closeDictPopover()
+    },
+    [clearVocabHoverTimers, clearVocabHoverHighlight, setMarkedVocabCursor, closeDictPopover]
+  )
+
+  const scheduleVocabHoverClose = useCallback(() => {
+    if (popoverModeRef.current !== 'vocab-hover') return
+    if (vocabHoverCloseTimerRef.current !== undefined) return
+    vocabHoverCloseTimerRef.current = window.setTimeout(() => {
+      vocabHoverCloseTimerRef.current = undefined
+      if (
+        popoverModeRef.current === 'vocab-hover' &&
+        !pointerInPopoverRef.current &&
+        !isPopoverEditorFocused()
+      ) {
+        closeVocabHoverNow(false)
+      }
+    }, VOCAB_HOVER_CLOSE_DELAY_MS)
+  }, [closeVocabHoverNow, isPopoverEditorFocused])
+
+  const closeAllDictionary = useCallback(
+    (rememberDismissed = false) => {
+      if (popoverModeRef.current === 'vocab-hover') {
+        closeVocabHoverNow(rememberDismissed)
+      } else {
+        clearVocabHoverTimers()
+        clearVocabHoverHighlight()
+        setMarkedVocabCursor(null, false)
+        activeVocabHoverKeyRef.current = ''
+        activeVocabHoverLemmaRef.current = ''
+        activeVocabAnchorRectRef.current = null
+        pointerInPopoverRef.current = false
+        popoverModeRef.current = 'closed'
+        lastHoverTokenRef.current = ''
+        closeDictPopover()
+      }
+    },
+    [
+      closeVocabHoverNow,
+      clearVocabHoverTimers,
+      clearVocabHoverHighlight,
+      setMarkedVocabCursor,
+      closeDictPopover,
+    ]
+  )
+
+  const onEscapeDismiss = useEffectEvent(() => {
+    if (dictPopoverAnchor) {
+      closeAllDictionary(true)
+    } else if (activeSelection) {
+      setActiveSelection(null)
+      viewRef.current?.deselect()
+    } else if (activeRightDrawer !== 'none') {
+      setActiveRightDrawer('none')
+    }
+  })
+
+  const onReaderKeyDown = useEffectEvent((e: KeyboardEvent) => {
+    if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === 'f') {
+      e.preventDefault()
+      setActiveRightDrawer('search')
+      window.setTimeout(() => searchInputRef.current?.focus(), 0)
+      return
+    }
+    if (e.key === 'Escape') {
+      onEscapeDismiss()
+      return
+    }
+    const target = e.target as HTMLElement | null
+    if (
+      target &&
+      (['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName) || target.isContentEditable)
+    ) {
+      return
+    }
+    if (e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return
+
+    // Identical page-flip shortcuts across Horizontal and Vertical reading modes
+    if (e.key === 'ArrowRight' || e.key === 'PageDown') {
+      e.preventDefault()
+      viewRef.current?.next()
+    } else if (e.key === 'ArrowLeft' || e.key === 'PageUp') {
+      e.preventDefault()
+      viewRef.current?.prev()
+    } else if (e.key === 'b' || e.key === 'B') {
+      toggleReaderMenu()
+    } else if (e.key === 'g' || e.key === 'G') {
+      setWorkspace('notes')
+    } else if ((e.key === 'f' || e.key === 'F') && activeBookRef.current) {
+      const modes: FuriganaMode[] = ['show', 'hide_known', 'hover', 'hide']
+      const nextIdx = (modes.indexOf(activeBookRef.current.furiganaMode) + 1) % modes.length
+      setBookFuriganaMode(modes[nextIdx])
+    }
+  })
+
+  const onReaderWheel = useEffectEvent((e: WheelEvent, fromIframe: boolean) => {
+    if (flowRef.current !== 'paginated') return
+    if (e.ctrlKey || e.metaKey) return
+
+    if (!fromIframe) {
+      const targetEl =
+        e.target instanceof Element
+          ? e.target
+          : (e.target as Node | null)?.parentElement ?? null
+      if (targetEl?.closest('[role="dialog"], aside, [data-reader-overlay="true"]')) {
+        return
+      }
+    }
+
+    e.preventDefault()
+    const turn = wheelPaginatorRef.current.consume({
+      deltaX: e.deltaX,
+      deltaY: e.deltaY,
+      deltaMode: e.deltaMode,
+      // Always use the parent window's monotonic clock so iframe & outer canvas events share one time origin
+      timestamp: performance.now(),
+    })
+    if (turn === 'next') {
+      viewRef.current?.next()
+    } else if (turn === 'prev') {
+      viewRef.current?.prev()
+    }
+  })
+
+  // Keep canvas size updated and wire mouse-wheel pagination on the canvas margin surface
+  useEffect(() => {
+    const el = canvasRef.current
+    if (!el) return
+    const update = () => {
+      setCanvasSize({
+        width: el.clientWidth || 960,
+        height: el.clientHeight || 640,
+      })
+    }
+    update()
+
+    const handleWheel = (ev: WheelEvent) => onReaderWheel(ev, false)
+    el.addEventListener('wheel', handleWheel, { passive: false })
+
+    let observer: ResizeObserver | undefined
+    if (typeof ResizeObserver !== 'undefined') {
+      observer = new ResizeObserver(update)
+      observer.observe(el)
+    }
+
+    return () => {
+      el.removeEventListener('wheel', handleWheel)
+      observer?.disconnect()
+    }
+  }, [activeBook?.bookHash])
+
+  const applyStylesToRenderer = useCallback(() => {
+    const view = viewRef.current
+    const book = activeBookRef.current
+    const app = appearanceRef.current
+    if (!view?.renderer || !book || !app) return
+    const css = buildReaderStylesheet({
+      theme: app.theme,
+      forceLtr: app.forceLtr,
+      forceVertical: app.forceVertical,
+      fontSizePx: app.fontSizePx,
+      lineHeight: app.lineHeight,
+      fontFamily: app.fontFamily,
+      furiganaMode: app.furiganaMode,
+      paragraphSpacingEm: 0.85,
+    })
+    view.renderer.setStyles?.(css)
+    if (!view.isFixedLayout) {
+      view.renderer.setAttribute('flow', app.flow)
+      view.renderer.setAttribute('max-inline-size', '780px')
+      view.renderer.setAttribute('gap', '6%')
+      view.renderer.setAttribute('margin', '44px')
+    }
+  }, [])
+
+  // Re-apply CSS styles & Global Vocab highlights whenever typography, furigana, or vocab changes
+  useEffect(() => {
+    applyStylesToRenderer()
+    const book = activeBookRef.current
+    if (!book) return
+    for (const ch of loadedChaptersRef.current.values()) {
+      applyAutoFurigana(ch.doc, ch.tokens, book.autoFurigana, vocabByLemma, book.furiganaMode)
+      const freshIndex = extractChapterTextIndex(ch.doc)
+      ch.plainText = freshIndex.plainText
+      ch.segments = freshIndex.segments
+      ch.markedSpans = resolveMarkedVocabSpans(ch.plainText, ch.tokens, vocabByLemma)
+      applyGlobalVocabHighlights(ch.doc, ch.segments, ch.markedSpans, vocabByLemma, book.furiganaMode)
+    }
+    if (hoveredDocRef.current && activeVocabHoverLemmaRef.current) {
+      const updated = vocabByLemma.get(activeVocabHoverLemmaRef.current)
+      if (!updated || updated.status === 'known' || updated.status === 'ignored') {
+        clearVocabHoverHighlight()
+        setMarkedVocabCursor(null, false)
+      }
+    }
+  }, [
+    applyStylesToRenderer,
+    clearVocabHoverHighlight,
+    setMarkedVocabCursor,
+    appearance?.theme,
+    appearance?.fontFamily,
+    appearance?.fontSizePx,
+    appearance?.lineHeight,
+    appearance?.flow,
+    appearance?.forceLtr,
+    appearance?.forceVertical,
+    appearance?.furiganaMode,
+    appearance?.autoFurigana,
+    vocabByLemma,
+  ])
+
+  // Re-tokenize active chapters when reading overrides change
+  useEffect(() => {
+    const book = activeBookRef.current
+    if (!book) return
+    let cancelled = false
+    ;(async () => {
+      for (const ch of loadedChaptersRef.current.values()) {
+        const idx = extractChapterTextIndex(ch.doc)
+        if (!idx.plainText.trim()) continue
+        const tokens = await backend.tokenizeText(book.bookHash, idx.plainText)
+        if (cancelled) return
+        ch.tokens = tokens
+        applyAutoFurigana(ch.doc, tokens, book.autoFurigana, vocabMapRef.current, book.furiganaMode)
+        const fresh = extractChapterTextIndex(ch.doc)
+        ch.plainText = fresh.plainText
+        ch.segments = fresh.segments
+        ch.markedSpans = resolveMarkedVocabSpans(ch.plainText, tokens, vocabMapRef.current)
+        applyGlobalVocabHighlights(
+          ch.doc,
+          ch.segments,
+          ch.markedSpans,
+          vocabMapRef.current,
+          book.furiganaMode
+        )
+      }
+    })()
+    return () => {
+      cancelled = true
+    }
+  }, [readingOverrides])
+
+  // Draw saved Note highlights whenever bookNotes changes
+  useEffect(() => {
+    const view = viewRef.current
+    if (!view || !activeBook) return
+    for (const note of bookNotes) {
+      view
+        .addAnnotation({
+          value: note.cfiRange,
+          color: NOTE_COLORS[note.color]?.highlightFill ?? NOTE_COLORS.sakura.highlightFill,
+          noteId: note.id,
+        })
+        .catch(() => {})
+    }
+  }, [bookNotes, activeBook])
+
+  // Handle jump-to-CFI from Notes Grid Hub
+  useEffect(() => {
+    if (!pendingJumpCfi || !viewRef.current || loadingBook) return
+    viewRef.current
+      .goTo(pendingJumpCfi)
+      .then(() => clearPendingJump())
+      .catch(() => clearPendingJump())
+  }, [pendingJumpCfi, loadingBook, clearPendingJump])
+
+  // Open & wire <foliate-view> once preferences are hydrated and activeBookHash / forceLtr are ready
+  useEffect(() => {
+    const view = viewRef.current
+    if (!view || !activeBook || !preferencesHydrated) return
+
+    let disposed = false
+    loadedChaptersRef.current.clear()
+    setLoadingBook(true)
+    setLoadError(null)
+    setActiveSelection(null)
+    beginRestore(activeBook.lastCfi)
+
+    const onLoad = async (e: Event) => {
+      const { doc, index } = (e as CustomEvent<{ doc: Document; index: number }>).detail
+      const book = activeBookRef.current
+      if (!book || disposed) return
+
+      normalizeChapterDocument(doc, Boolean(appearanceRef.current?.forceLtr))
+
+      // Tokenize chapter in Rust for Global Vocab highlights, Auto-Furigana, and Shift+Hover lookup
+      const textIdx = extractChapterTextIndex(doc)
+      const initialSpans = resolveMarkedVocabSpans(textIdx.plainText, [], vocabMapRef.current)
+      const chapterMeta: LoadedChapterMeta = {
+        doc,
+        index,
+        plainText: textIdx.plainText,
+        segments: textIdx.segments,
+        tokens: [],
+        markedSpans: initialSpans,
+      }
+      loadedChaptersRef.current.set(index, chapterMeta)
+      applyGlobalVocabHighlights(
+        doc,
+        chapterMeta.segments,
+        chapterMeta.markedSpans,
+        vocabMapRef.current,
+        book.furiganaMode
+      )
+
+      if (textIdx.plainText.trim().length > 0) {
+        backend
+          .tokenizeText(book.bookHash, textIdx.plainText)
+          .then((tokens) => {
+            if (disposed) return
+            chapterMeta.tokens = tokens
+            applyAutoFurigana(doc, tokens, book.autoFurigana, vocabMapRef.current, book.furiganaMode)
+            const fresh = extractChapterTextIndex(doc)
+            chapterMeta.plainText = fresh.plainText
+            chapterMeta.segments = fresh.segments
+            chapterMeta.markedSpans = resolveMarkedVocabSpans(
+              chapterMeta.plainText,
+              tokens,
+              vocabMapRef.current
+            )
+            applyGlobalVocabHighlights(
+              doc,
+              chapterMeta.segments,
+              chapterMeta.markedSpans,
+              vocabMapRef.current,
+              book.furiganaMode
+            )
+          })
+          .catch(() => {})
+      }
+
+      // Clear hover popover immediately on mousedown so drag-selection is unimpeded
+      doc.addEventListener('mousedown', () => {
+        setMarkedVocabCursor(null, false)
+        window.clearTimeout(vocabHoverOpenTimerRef.current)
+        vocabHoverOpenTimerRef.current = undefined
+        pendingVocabHoverKeyRef.current = ''
+        if (popoverModeRef.current === 'vocab-hover') {
+          closeVocabHoverNow(false)
+        }
+      })
+
+      // Bridge the pointer gap from iframe text onto floating DictionaryPopover
+      doc.documentElement.addEventListener('mouseleave', () => {
+        setMarkedVocabCursor(null, false)
+        window.clearTimeout(vocabHoverOpenTimerRef.current)
+        vocabHoverOpenTimerRef.current = undefined
+        pendingVocabHoverKeyRef.current = ''
+        if (popoverModeRef.current === 'vocab-hover') {
+          scheduleVocabHoverClose()
+        }
+      })
+
+      // Wire selection listener -> SelectionToolbar + floating DictionaryPopover for word-length selections
+      doc.addEventListener('mouseup', () => {
+        const sel = doc.defaultView?.getSelection()
+        if (!sel || sel.isCollapsed || sel.rangeCount === 0) {
+          setActiveSelection(null)
+          closeAllDictionary(false)
+          return
+        }
+        const range = sel.getRangeAt(0)
+        const selectedText = cleanRangeText(range)
+        if (!selectedText) {
+          setActiveSelection(null)
+          closeAllDictionary(false)
+          return
+        }
+        const sentence = extractSurroundingSentence(range)
+        const cfi = view.getCFI(index, range)
+
+        // Translate iframe coordinates into center canvas coordinates
+        const rangeRect = range.getBoundingClientRect()
+        const frameEl = doc.defaultView?.frameElement as HTMLElement | null
+        const frameRect = frameEl?.getBoundingClientRect() ?? { top: 0, left: 0 }
+        const canvasRect = canvasRef.current?.getBoundingClientRect() ?? { top: 0, left: 0 }
+
+        const rect = {
+          top: frameRect.top + rangeRect.top - canvasRect.top,
+          left: frameRect.left + rangeRect.left - canvasRect.left,
+          bottom: frameRect.top + rangeRect.bottom - canvasRect.top,
+          right: frameRect.left + rangeRect.right - canvasRect.left,
+        }
+
+        setActiveSelection({
+          text: selectedText,
+          sentence,
+          cfi,
+          chapterTitle: currentChapterRef.current || null,
+          rect,
+        })
+
+        // Auto-open floating dictionary for word/short-phrase selections (<= 20 chars)
+        if (selectedText.length <= 20) {
+          clearVocabHoverTimers()
+          clearVocabHoverHighlight()
+          activeVocabHoverKeyRef.current = ''
+          activeVocabHoverLemmaRef.current = ''
+          popoverModeRef.current = 'pinned'
+          lookupWord(selectedText, rect)
+        } else {
+          closeAllDictionary(false)
+        }
+      })
+
+      // Wire Yomitan-style Shift+Hover and plain Marked-Vocabulary Hover dictionary lookup
+      doc.addEventListener('mousemove', (ev: MouseEvent) => {
+        // Priority 1: Shift + Hover instant lookup across all words
+        if (ev.shiftKey && hoverEnabledRef.current) {
+          clearVocabHoverTimers()
+          clearVocabHoverHighlight()
+          setMarkedVocabCursor(null, false)
+          activeVocabHoverKeyRef.current = ''
+          activeVocabHoverLemmaRef.current = ''
+          activeVocabAnchorRectRef.current = null
+
+          const caretRange = doc.caretRangeFromPoint?.(ev.clientX, ev.clientY)
+          if (!caretRange || caretRange.startContainer.nodeType !== Node.TEXT_NODE) return
+          const offset = domPointToOffset(
+            chapterMeta.segments,
+            caretRange.startContainer,
+            caretRange.startOffset
+          )
+          if (offset === null) return
+
+          const tok = findTokenAtOffset(chapterMeta.tokens, offset)
+          const textNode = caretRange.startContainer as Text
+          const nodeText = textNode.nodeValue ?? ''
+          const query = tok
+            ? tok.surface
+            : nodeText.slice(caretRange.startOffset, caretRange.startOffset + 12)
+          if (!query.trim() || query === lastHoverTokenRef.current) return
+          lastHoverTokenRef.current = query
+
+          let hoverRange: Range | null = null
+          if (tok) {
+            hoverRange = offsetsToRange(doc, chapterMeta.segments, tok.start, tok.end)
+          }
+          if (!hoverRange) {
+            try {
+              hoverRange = doc.createRange()
+              const start = Math.min(caretRange.startOffset, textNode.length)
+              const end = Math.min(textNode.length, start + Math.max(1, query.length))
+              hoverRange.setStart(textNode, start)
+              hoverRange.setEnd(textNode, end)
+            } catch {
+              hoverRange = null
+            }
+          }
+
+          const rangeRect = (hoverRange ?? caretRange).getBoundingClientRect()
+          const frameEl = doc.defaultView?.frameElement as HTMLElement | null
+          const frameRect = frameEl?.getBoundingClientRect() ?? { top: 0, left: 0 }
+          const canvasRect = canvasRef.current?.getBoundingClientRect() ?? { top: 0, left: 0 }
+
+          const rect = {
+            top: frameRect.top + rangeRect.top - canvasRect.top,
+            left: frameRect.left + rangeRect.left - canvasRect.left,
+            bottom: frameRect.top + rangeRect.bottom - canvasRect.top,
+            right: frameRect.left + rangeRect.right - canvasRect.left,
+          }
+
+          popoverModeRef.current = 'pinned'
+          lookupWord(query, rect)
+          return
+        }
+
+        // Priority 2: Plain hover over visually marked Global Vocabulary words
+        if (
+          ev.buttons !== 0 ||
+          activeSelectionRef.current !== null ||
+          popoverModeRef.current === 'pinned'
+        ) {
+          setMarkedVocabCursor(null, false)
+          return
+        }
+
+        const caret = resolveCaretPoint(doc, ev.clientX, ev.clientY)
+        const hit = caret
+          ? findMarkedVocabHitAtPoint({
+              doc,
+              segments: chapterMeta.segments,
+              markedSpans: chapterMeta.markedSpans,
+              caretNode: caret.node,
+              caretOffset: caret.offset,
+              clientX: ev.clientX,
+              clientY: ev.clientY,
+            })
+          : null
+
+        if (!hit) {
+          setMarkedVocabCursor(null, false)
+          dismissedVocabHoverKeyRef.current = ''
+          window.clearTimeout(vocabHoverOpenTimerRef.current)
+          vocabHoverOpenTimerRef.current = undefined
+          pendingVocabHoverKeyRef.current = ''
+          if (popoverModeRef.current === 'vocab-hover') {
+            const anchorRect = activeVocabAnchorRectRef.current
+            const popoverElRect = popoverRef.current?.getBoundingClientRect()
+            const canvasRect = canvasRef.current?.getBoundingClientRect()
+            if (anchorRect && popoverElRect && canvasRect) {
+              const frameEl = doc.defaultView?.frameElement as HTMLElement | null
+              const frameRect = frameEl?.getBoundingClientRect() ?? { top: 0, left: 0 }
+              const canvasX = frameRect.left + ev.clientX - canvasRect.left
+              const canvasY = frameRect.top + ev.clientY - canvasRect.top
+              const popoverCanvasRect: SimpleRect = {
+                top: popoverElRect.top - canvasRect.top,
+                left: popoverElRect.left - canvasRect.left,
+                bottom: popoverElRect.bottom - canvasRect.top,
+                right: popoverElRect.right - canvasRect.left,
+              }
+              if (isPointInPopoverBridge(canvasX, canvasY, anchorRect, popoverCanvasRect)) {
+                window.clearTimeout(vocabHoverCloseTimerRef.current)
+                vocabHoverCloseTimerRef.current = undefined
+                return
+              }
+            }
+            scheduleVocabHoverClose()
+          }
+          return
+        }
+
+        setMarkedVocabCursor(doc, true)
+        window.clearTimeout(vocabHoverCloseTimerRef.current)
+        vocabHoverCloseTimerRef.current = undefined
+
+        const hoverKey = `${index}:${hit.span.start}:${hit.span.end}:${hit.vocab.lemma}`
+        if (hoverKey === dismissedVocabHoverKeyRef.current) return
+        if (
+          (popoverModeRef.current === 'vocab-hover' &&
+            activeVocabHoverKeyRef.current === hoverKey) ||
+          pendingVocabHoverKeyRef.current === hoverKey
+        ) {
+          return
+        }
+
+        window.clearTimeout(vocabHoverOpenTimerRef.current)
+        pendingVocabHoverKeyRef.current = hoverKey
+
+        const delayMs = popoverModeRef.current === 'vocab-hover' ? 0 : VOCAB_HOVER_OPEN_DELAY_MS
+        const openHitPopover = () => {
+          vocabHoverOpenTimerRef.current = undefined
+          pendingVocabHoverKeyRef.current = ''
+          if (
+            disposed ||
+            activeSelectionRef.current !== null ||
+            popoverModeRef.current === 'pinned'
+          ) {
+            return
+          }
+
+          const frameEl = doc.defaultView?.frameElement as HTMLElement | null
+          const frameRect = frameEl?.getBoundingClientRect() ?? { top: 0, left: 0 }
+          const canvasRect = canvasRef.current?.getBoundingClientRect() ?? { top: 0, left: 0 }
+
+          const rect = {
+            top: frameRect.top + hit.rect.top - canvasRect.top,
+            left: frameRect.left + hit.rect.left - canvasRect.left,
+            bottom: frameRect.top + hit.rect.bottom - canvasRect.top,
+            right: frameRect.left + hit.rect.right - canvasRect.left,
+          }
+
+          if (hoveredDocRef.current && hoveredDocRef.current !== doc) {
+            setHoveredVocabHighlight(hoveredDocRef.current, null)
+          }
+          setHoveredVocabHighlight(doc, { ranges: hit.ranges, rubies: hit.rubies })
+          hoveredDocRef.current = doc
+          activeVocabHoverKeyRef.current = hoverKey
+          activeVocabHoverLemmaRef.current = hit.vocab.lemma
+          activeVocabAnchorRectRef.current = rect
+          popoverModeRef.current = 'vocab-hover'
+          lookupWord(hit.vocab.lemma, rect)
+        }
+
+        if (delayMs === 0) {
+          openHitPopover()
+        } else {
+          vocabHoverOpenTimerRef.current = window.setTimeout(openHitPopover, delayMs)
+        }
+      })
+
+      // Route keyboard & wheel navigation inside the EPUB iframe using unified handlers
+      doc.addEventListener('keydown', (ev: KeyboardEvent) => {
+        onReaderKeyDown(ev)
+      })
+      doc.addEventListener(
+        'wheel',
+        (ev: WheelEvent) => {
+          onReaderWheel(ev, true)
+        },
+        { passive: false }
+      )
+    }
+
+    const onRelocate = (e: Event) => {
+      const detail = (e as CustomEvent).detail
+      if (!detail || disposed) return
+      const frac = typeof detail.fraction === 'number' ? detail.fraction : 0
+      const label = detail.tocItem?.label ?? ''
+      setFraction(frac)
+      setCurrentChapterLabel(label)
+      setActiveSelection(null)
+      closeAllDictionary(false)
+      dismissedVocabHoverKeyRef.current = ''
+
+      if (detail.cfi && activeBookRef.current) {
+        handleRelocate({
+          cfi: detail.cfi,
+          progress: frac,
+          chapterTitle: label || null,
+        })
+      }
+    }
+
+    const onDrawAnnotation = (e: Event) => {
+      const { draw, annotation } = (e as CustomEvent).detail
+      draw(Overlayer.highlight, { color: annotation.color || NOTE_COLORS.sakura.highlightFill })
+    }
+
+    const onCreateOverlay = () => {
+      for (const note of bookNotesRef.current) {
+        view
+          .addAnnotation({
+            value: note.cfiRange,
+            color: NOTE_COLORS[note.color]?.highlightFill ?? NOTE_COLORS.sakura.highlightFill,
+            noteId: note.id,
+          })
+          .catch(() => {})
+      }
+    }
+
+    view.addEventListener('load', onLoad)
+    view.addEventListener('relocate', onRelocate)
+    view.addEventListener('draw-annotation', onDrawAnnotation)
+    view.addEventListener('create-overlay', onCreateOverlay)
+
+    ;(async () => {
+      try {
+        view.close()
+        const file = await backend.readBookBlob(activeBook.bookHash)
+        if (disposed) return
+        const parsedBook = await makeBook(file)
+        if (disposed) return
+
+        const effectiveWritingMode = resolveWritingMode(activeBook)
+        if (
+          effectiveWritingMode === 'horizontal' &&
+          (activeBook.writingMode === 'horizontal' || activeBook.forceLtr)
+        ) {
+          parsedBook.dir = 'ltr'
+        } else if (effectiveWritingMode === 'vertical' && activeBook.originalDir !== 'rtl') {
+          parsedBook.dir = 'rtl'
+        }
+
+        await view.open(parsedBook)
+        if (disposed) {
+          view.close()
+          return
+        }
+        setToc((parsedBook.toc as TocItem[]) ?? [])
+        applyStylesToRenderer()
+
+        const initialTarget =
+          pendingJumpCfi ||
+          getRestoreTargetCfi(activeBook.bookHash, activeBook.lastCfi) ||
+          undefined
+        await view.init({
+          lastLocation: initialTarget,
+          showTextStart: !initialTarget,
+        })
+        if (disposed) {
+          view.close()
+          return
+        }
+        finishRestore(view.lastLocation?.cfi ?? initialTarget ?? null)
+        if (pendingJumpCfi) clearPendingJump()
+      } catch (err) {
+        console.error('Failed opening EPUB in foliate-view:', err)
+        if (!disposed) {
+          const message = err instanceof Error ? err.message : String(err)
+          setLoadError(message || 'Unable to open EPUB file.')
+        }
+      } finally {
+        if (!disposed) setLoadingBook(false)
+      }
+    })()
+
+    return () => {
+      disposed = true
+      flushProgress()
+      clearVocabHoverTimers()
+      clearVocabHoverHighlight()
+      setMarkedVocabCursor(null, false)
+      activeVocabHoverKeyRef.current = ''
+      activeVocabHoverLemmaRef.current = ''
+      activeVocabAnchorRectRef.current = null
+      dismissedVocabHoverKeyRef.current = ''
+      pointerInPopoverRef.current = false
+      popoverModeRef.current = 'closed'
+      wheelPaginatorRef.current.reset()
+      cancelInFlightSearch()
+      setActiveSearchQuery('')
+      setSearchResults([])
+      setCollapsedSearchSections({})
+      setActiveSearchIndex(-1)
+      searchResultRefs.current = []
+      view.removeEventListener('load', onLoad)
+      view.removeEventListener('relocate', onRelocate)
+      view.removeEventListener('draw-annotation', onDrawAnnotation)
+      view.removeEventListener('create-overlay', onCreateOverlay)
+      view.close()
+    }
+    // Re-open book cleanly when activeBookHash, writing mode, preferencesHydrated, or manual retry changes
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeBook?.bookHash, activeBook?.forceLtr, activeBook?.writingMode, preferencesHydrated, reloadNonce])
+
+  const cancelInFlightSearch = useCallback(() => {
+    searchRunIdRef.current += 1
+    const iter = activeSearchIterRef.current
+    activeSearchIterRef.current = null
+    if (iter && typeof iter.return === 'function') {
+      void iter.return(undefined).catch(() => {})
+    }
+    setSearching(false)
+  }, [])
+
+  const searchSections = useMemo(
+    () => groupSearchResultsBySection(searchResults),
+    [searchResults]
+  )
+
+  const toggleSearchSection = useCallback((sectionKey: string) => {
+    setCollapsedSearchSections((prev) => ({ ...prev, [sectionKey]: !prev[sectionKey] }))
+  }, [])
+
+  const handleClearSearch = useCallback(() => {
+    cancelInFlightSearch()
+    viewRef.current?.clearSearch()
+    setSearchQuery('')
+    setActiveSearchQuery('')
+    setSearchResults([])
+    setCollapsedSearchSections({})
+    setActiveSearchIndex(-1)
+    searchResultRefs.current = []
+  }, [cancelInFlightSearch])
+
+  // Reset search input and active search state when switching books
+  useEffect(() => {
+    cancelInFlightSearch()
+    setSearchQuery('')
+    setActiveSearchQuery('')
+    setSearchResults([])
+    setCollapsedSearchSections({})
+    setActiveSearchIndex(-1)
+    searchResultRefs.current = []
+  }, [activeBook?.bookHash, cancelInFlightSearch])
+
+  // Focus search input when opening the Search sidebar
+  useEffect(() => {
+    if (activeRightDrawer === 'search') {
+      window.setTimeout(() => searchInputRef.current?.focus(), 0)
+    }
+  }, [activeRightDrawer])
+
+  // Auto-expand the section containing the active search match
+  useEffect(() => {
+    if (activeSearchIndex < 0) return
+    const ownerSection = searchSections.find((sec) =>
+      sec.items.some((entry) => entry.flatIndex === activeSearchIndex)
+    )
+    if (!ownerSection) return
+    setCollapsedSearchSections((prev) =>
+      prev[ownerSection.key] ? { ...prev, [ownerSection.key]: false } : prev
+    )
+  }, [activeSearchIndex, searchSections])
+
+  // Scroll the active search result box into view when the Search sidebar is open
+  useEffect(() => {
+    if (activeRightDrawer === 'search' && activeSearchIndex >= 0) {
+      searchResultRefs.current[activeSearchIndex]?.scrollIntoView({ block: 'nearest' })
+    }
+  }, [activeRightDrawer, activeSearchIndex, collapsedSearchSections])
+
+  // Keyboard shortcuts for desktop flagship ergonomics
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => onReaderKeyDown(e)
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [])
+
+  const runInBookSearch = useCallback(
+    async (rawQuery: string) => {
+      const trimmed = rawQuery.trim()
+      if (!viewRef.current || !trimmed) return
+      cancelInFlightSearch()
+      const runId = (searchRunIdRef.current += 1)
+      setSearching(true)
+      setActiveSearchQuery(trimmed)
+      setSearchResults([])
+      setCollapsedSearchSections({})
+      setActiveSearchIndex(-1)
+      searchResultRefs.current = []
+      const collected: SearchResultItem[] = []
+      const iter = viewRef.current.search({ query: trimmed })
+      activeSearchIterRef.current = iter
+      try {
+        for await (const res of iter) {
+          if (searchRunIdRef.current !== runId || res === 'done') break
+          if (res.subitems) {
+            for (const item of res.subitems) {
+              collected.push({
+                cfi: item.cfi,
+                pre: item.excerpt.pre,
+                match: item.excerpt.match,
+                post: item.excerpt.post,
+                chapter: item.label || res.label || '',
+              })
+            }
+            setSearchResults([...collected])
+          }
+        }
+      } finally {
+        if (searchRunIdRef.current === runId) {
+          activeSearchIterRef.current = null
+          setSearching(false)
+        }
+      }
+    },
+    [cancelInFlightSearch]
+  )
+
+  const handleInBookSearch = (e: React.FormEvent) => {
+    e.preventDefault()
+    void runInBookSearch(searchQuery)
+  }
+
+  const handleSearchFromSelection = useCallback(
+    (selectedText: string) => {
+      const trimmed = selectedText.trim()
+      if (!trimmed) return
+      setSearchQuery(trimmed)
+      setActiveRightDrawer('search')
+      setActiveSelection(null)
+      closeAllDictionary(false)
+      viewRef.current?.deselect()
+      void runInBookSearch(trimmed)
+    },
+    [closeAllDictionary, runInBookSearch]
+  )
+
+  const jumpToSearchResult = useCallback(
+    (index: number) => {
+      if (index < 0 || index >= searchResults.length) return
+      setActiveSearchIndex(index)
+      viewRef.current?.goTo(searchResults[index].cfi)
+    },
+    [searchResults]
+  )
+
+  const jumpToPrevSearchMatch = useCallback(() => {
+    const prevIdx = getPrevSearchIndex(activeSearchIndex, searchResults.length)
+    if (prevIdx >= 0) jumpToSearchResult(prevIdx)
+  }, [activeSearchIndex, searchResults.length, jumpToSearchResult])
+
+  const jumpToNextSearchMatch = useCallback(() => {
+    const nextIdx = getNextSearchIndex(activeSearchIndex, searchResults.length)
+    if (nextIdx >= 0) jumpToSearchResult(nextIdx)
+  }, [activeSearchIndex, searchResults.length, jumpToSearchResult])
+
+  if (!activeBook) {
+    return (
+      <main className="flex-1 flex flex-col items-center justify-center p-10 text-center">
+        <div
+          aria-hidden="true"
+          className="w-16 h-16 rounded-ui-card flex items-center justify-center text-3xl mb-4 border select-none"
+          style={{
+            backgroundColor: 'var(--bg-surface)',
+            borderColor: 'var(--border-subtle)',
+          }}
+        >
+          🌀
+        </div>
+        <h2 className="text-xl font-semibold mb-2">No Book Open</h2>
+        <p className="text-sm mb-6 max-w-md" style={{ color: 'var(--ink-secondary)' }}>
+          Pick a Japanese EPUB from your Library to start reading.
+        </p>
+        <button
+          type="button"
+          onClick={() => setWorkspace('library')}
+          className="px-4 py-2 rounded-ui-control text-xs font-medium border cursor-pointer"
+          style={{
+            backgroundColor: 'var(--accent-soft)',
+            borderColor: 'var(--accent)',
+            color: 'var(--accent-deep)',
+          }}
+        >
+          Go to Library
+        </button>
+      </main>
+    )
+  }
+
+  const popoverAnchor = dictPopoverAnchor ?? activeSelection?.rect ?? null
+  const isVerticalText =
+    Boolean(appearance?.writingMode === 'vertical') ||
+    Boolean(popoverAnchor && popoverAnchor.bottom - popoverAnchor.top > (popoverAnchor.right - popoverAnchor.left) * 1.4)
+
+  const floatingLayout = popoverAnchor
+    ? computeDictionaryLayout({
+        anchorRect: popoverAnchor,
+        canvasSize,
+        toolbarSize: { width: 290, height: 38 },
+        showToolbar: Boolean(activeSelection),
+        isVertical: isVerticalText,
+      })
+    : null
+
+  return (
+    <div className="flex-1 flex min-h-0 overflow-hidden">
+      {/* FULL-WIDTH READING CANVAS (never resizes on dictionary or menu toggle) */}
+      <section className="flex-1 flex flex-col min-w-0 min-h-0 relative">
+        {/* Top Bar: ONLY Back to Library on top left, title centered, controls & menu button on top right */}
+        <div
+          className="h-10 px-bar-x border-b grid grid-cols-[auto_1fr_auto] items-center gap-3 text-xs shrink-0 select-none"
+          style={{
+            backgroundColor: 'var(--bg-canvas)',
+            borderColor: 'var(--border-subtle)',
+            color: 'var(--ink-secondary)',
+          }}
+        >
+          <div className="flex items-center">
+            <button
+              type="button"
+              onClick={() => setWorkspace('library')}
+              title="Back to Library"
+              className="px-2 py-1 rounded-md flex items-center gap-1 hover:bg-[var(--bg-subtle)] cursor-pointer shrink-0"
+            >
+              <ArrowLeft className="w-3.5 h-3.5" />
+              <span>Library</span>
+            </button>
+          </div>
+
+          <span className="truncate text-center px-2">
+            {currentChapterLabel || activeBook.title}
+          </span>
+
+          <div className="flex items-center gap-2.5 justify-end">
+            <span className="text-[11px] tabular-nums" style={{ color: 'var(--ink-tertiary)' }}>
+              {Math.round(fraction * 100)}%
+            </span>
+            <button
+              type="button"
+              onClick={toggleSearchDrawer}
+              title="Search (Ctrl+F)"
+              aria-label="Search"
+              aria-expanded={activeRightDrawer === 'search'}
+              className="relative p-1.5 rounded-md flex items-center justify-center border cursor-pointer shrink-0"
+              style={{
+                backgroundColor:
+                  activeRightDrawer === 'search' ? 'var(--accent-soft)' : 'transparent',
+                borderColor:
+                  activeRightDrawer === 'search' ? 'var(--accent)' : 'var(--border-subtle)',
+                color:
+                  activeRightDrawer === 'search'
+                    ? 'var(--accent-deep)'
+                    : 'var(--ink-secondary)',
+              }}
+            >
+              <SearchIcon className="w-3.5 h-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={toggleReaderMenu}
+              title="Reader Menu (B)"
+              aria-label="Reader Menu"
+              aria-expanded={activeRightDrawer === 'menu'}
+              className="px-2 py-1 rounded-md flex items-center gap-1 border cursor-pointer shrink-0"
+              style={{
+                backgroundColor:
+                  activeRightDrawer === 'menu' ? 'var(--accent-soft)' : 'transparent',
+                borderColor:
+                  activeRightDrawer === 'menu' ? 'var(--accent)' : 'var(--border-subtle)',
+                color:
+                  activeRightDrawer === 'menu'
+                    ? 'var(--accent-deep)'
+                    : 'var(--ink-secondary)',
+              }}
+            >
+              <PanelRight className="w-3.5 h-3.5" />
+              <span className="text-[11px]">Menu</span>
+            </button>
+          </div>
+        </div>
+
+        {/* Foliate-JS Book Surface + Non-Reflowing Floating Overlays */}
+        <div ref={canvasRef} className="flex-1 relative min-h-0 overflow-hidden">
+          {loadingBook && (
+            <div
+              className="absolute inset-0 z-20 flex items-center justify-center text-sm"
+              style={{ backgroundColor: 'var(--bg-canvas)', color: 'var(--ink-secondary)' }}
+            >
+              本を開いています…
+            </div>
+          )}
+
+          {loadError && !loadingBook && (
+            <div
+              role="alert"
+              className="absolute inset-0 z-20 flex flex-col items-center justify-center p-8 text-center"
+              style={{ backgroundColor: 'var(--bg-canvas)' }}
+            >
+              <div
+                className="max-w-md rounded-ui-card border p-modal space-y-group"
+                style={{
+                  backgroundColor: 'var(--bg-surface)',
+                  borderColor: 'var(--accent)',
+                }}
+              >
+                <h3 className="text-base font-semibold">
+                  Could not open EPUB
+                </h3>
+                <p
+                  className="text-xs leading-relaxed break-words"
+                  style={{ color: 'var(--ink-secondary)' }}
+                >
+                  {loadError}
+                </p>
+                <div className="flex items-center justify-center gap-2.5 pt-1">
+                  <button
+                    type="button"
+                    onClick={() => setReloadNonce((n) => n + 1)}
+                    className="px-3.5 py-1.5 rounded-ui-control text-xs font-medium border cursor-pointer"
+                    style={{
+                      backgroundColor: 'var(--accent-soft)',
+                      borderColor: 'var(--accent)',
+                      color: 'var(--accent-deep)',
+                    }}
+                  >
+                    Retry
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setWorkspace('library')}
+                    className="px-3.5 py-1.5 rounded-ui-control text-xs font-medium border cursor-pointer"
+                    style={{
+                      backgroundColor: 'var(--bg-elevated)',
+                      borderColor: 'var(--border-strong)',
+                    }}
+                  >
+                    Back to Library
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* Selection Toolbar */}
+          {activeSelection && (
+            <SelectionToolbar
+              selection={activeSelection}
+              bookHash={activeBook.bookHash}
+              position={floatingLayout?.toolbar}
+              dictionaryOpen={Boolean(dictPopoverAnchor)}
+              onSearch={handleSearchFromSelection}
+              onLookup={(txt) => {
+                clearVocabHoverTimers()
+                clearVocabHoverHighlight()
+                activeVocabHoverKeyRef.current = ''
+                activeVocabHoverLemmaRef.current = ''
+                popoverModeRef.current = 'pinned'
+                lookupWord(txt, activeSelection.rect)
+              }}
+              onOpenNote={() => {
+                closeAllDictionary(false)
+              }}
+              onSaveNote={async (payload) => {
+                await createNote({
+                  bookHash: activeBook.bookHash,
+                  cfiRange: activeSelection.cfi,
+                  chapterTitle: activeSelection.chapterTitle,
+                  highlightText: payload.highlightText,
+                  quotedLine: payload.quotedLine,
+                  noteBody: payload.noteBody,
+                  color: payload.color as NoteColor,
+                  tags: payload.tags,
+                })
+                viewRef.current?.deselect()
+              }}
+              onClose={() => {
+                setActiveSelection(null)
+                closeAllDictionary(true)
+                viewRef.current?.deselect()
+              }}
+            />
+          )}
+
+          {/* Unified Floating Dictionary Dialogue Box */}
+          {dictPopoverAnchor && floatingLayout && (
+            <DictionaryPopover
+              containerRef={popoverRef}
+              lookup={dictLookup}
+              loading={dictLoading}
+              position={floatingLayout.popover}
+              onMouseEnter={() => {
+                pointerInPopoverRef.current = true
+                window.clearTimeout(vocabHoverCloseTimerRef.current)
+                vocabHoverCloseTimerRef.current = undefined
+              }}
+              onMouseLeave={() => {
+                pointerInPopoverRef.current = false
+                if (popoverModeRef.current === 'vocab-hover') {
+                  scheduleVocabHoverClose()
+                }
+              }}
+              onBlurCapture={() => {
+                window.setTimeout(() => {
+                  if (
+                    popoverModeRef.current === 'vocab-hover' &&
+                    !pointerInPopoverRef.current &&
+                    !isPopoverEditorFocused()
+                  ) {
+                    scheduleVocabHoverClose()
+                  }
+                }, 0)
+              }}
+              onLookup={lookupWord}
+              onClose={() => closeAllDictionary(true)}
+            />
+          )}
+
+          {/* SHARED RIGHT OVERLAY SIDEBAR: Reader Menu or Search */}
+          {activeRightDrawer !== 'none' && (
+            <aside
+              aria-label={activeRightDrawer === 'search' ? 'Search' : 'Reader menu'}
+              className="absolute top-0 right-0 bottom-0 z-30 w-[312px] max-w-[85vw] border-l shadow-2xl flex flex-col overflow-hidden"
+              style={{
+                backgroundColor: 'var(--bg-surface)',
+                borderColor: 'var(--border-strong)',
+              }}
+            >
+              <div
+                className="px-panel py-3 border-b flex items-center justify-between"
+                style={{ borderColor: 'var(--border-subtle)' }}
+              >
+                <span className="text-xs font-semibold">
+                  {activeRightDrawer === 'search' ? 'Search' : 'Reader Menu'}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setActiveRightDrawer('none')}
+                  aria-label={
+                    activeRightDrawer === 'search' ? 'Close search' : 'Close reader menu'
+                  }
+                  title="Close (Escape)"
+                  className="p-1 rounded-md hover:opacity-80 cursor-pointer"
+                  style={{ color: 'var(--ink-tertiary)' }}
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              {activeRightDrawer === 'menu' && (
+                <div
+                  className="grid grid-cols-2 border-b p-2 gap-1.5"
+                  style={{ borderColor: 'var(--border-subtle)' }}
+                >
+                  {(
+                    [
+                      { id: 'toc', label: 'Table of Contents', icon: List, fullRow: true },
+                      { id: 'typography', label: 'Typography', icon: SlidersHorizontal, fullRow: false },
+                      { id: 'names', label: 'Name Readings', icon: Languages, fullRow: false },
+                    ] as const
+                  ).map((tab) => {
+                    const Icon = tab.icon
+                    const active = menuTab === tab.id
+                    return (
+                      <button
+                        key={tab.id}
+                        type="button"
+                        onClick={() => setMenuTab(tab.id)}
+                        className={`py-1.5 px-2.5 rounded-ui-control text-[11px] font-medium flex items-center gap-1.5 cursor-pointer ${
+                          tab.fullRow ? 'col-span-2' : ''
+                        }`}
+                        style={{
+                          backgroundColor: active ? 'var(--bg-elevated)' : 'transparent',
+                          color: active ? 'var(--ink-primary)' : 'var(--ink-tertiary)',
+                        }}
+                      >
+                        <Icon className="w-3.5 h-3.5 shrink-0" />
+                        <span className="truncate">{tab.label}</span>
+                      </button>
+                    )
+                  })}
+                </div>
+              )}
+
+              <div className="flex-1 overflow-y-auto p-panel">
+                {activeRightDrawer === 'menu' && menuTab === 'toc' && (
+                  <div className="space-y-1">
+                    <div
+                      className="text-[11px] font-medium uppercase tracking-wider mb-2"
+                      style={{ color: 'var(--ink-tertiary)' }}
+                    >
+                      目次 · Table of Contents
+                    </div>
+                    {toc.length === 0 ? (
+                      <p className="text-xs" style={{ color: 'var(--ink-tertiary)' }}>
+                        No table of contents found.
+                      </p>
+                    ) : (
+                      toc.map((item, idx) => (
+                        <button
+                          key={`${item.href}-${idx}`}
+                          type="button"
+                          onClick={() => viewRef.current?.goTo(item.href)}
+                          className="w-full text-left px-2.5 py-2 rounded-ui-control text-xs transition-colors cursor-pointer hover:opacity-85"
+                          style={{
+                            backgroundColor:
+                              currentChapterLabel === item.label
+                                ? 'var(--accent-soft)'
+                                : 'transparent',
+                            color:
+                              currentChapterLabel === item.label
+                                ? 'var(--accent-deep)'
+                                : 'var(--ink-primary)',
+                          }}
+                        >
+                          {item.label}
+                        </button>
+                      ))
+                    )}
+                  </div>
+                )}
+
+                {activeRightDrawer === 'menu' && menuTab === 'typography' && appearance && (
+                  <div className="space-y-section text-xs">
+                    {/* Writing Mode */}
+                    <div className="space-y-field">
+                      <span className="font-semibold block">Writing Mode</span>
+                      <div className="grid grid-cols-2 gap-1.5">
+                        {WRITING_MODES.map((m) => {
+                          const active = appearance.writingMode === m.id
+                          return (
+                            <button
+                              key={m.id}
+                              type="button"
+                              onClick={() => setBookWritingMode(m.id)}
+                              className="py-1.5 rounded-ui-control text-[11px] font-medium border cursor-pointer"
+                              style={{
+                                backgroundColor: active
+                                  ? 'var(--accent-soft)'
+                                  : 'var(--bg-elevated)',
+                                borderColor: active ? 'var(--accent)' : 'var(--border-subtle)',
+                                color: active ? 'var(--accent-deep)' : 'var(--ink-secondary)',
+                              }}
+                            >
+                              {m.label}
+                            </button>
+                          )
+                        })}
+                      </div>
+                    </div>
+
+                    {/* Book Theme */}
+                    <div className="space-y-field">
+                      <span className="font-semibold block">Book Theme</span>
+                      <div className="grid grid-cols-3 gap-1.5">
+                        {THEME_LIST.map((t) => {
+                          const active = appearance.theme === t.id
+                          return (
+                            <button
+                              key={t.id}
+                              type="button"
+                              onClick={() => setBookTheme(t.id)}
+                              className="py-1.5 px-2 rounded-ui-control text-[11px] font-medium border flex items-center justify-center gap-1.5 cursor-pointer"
+                              style={{
+                                backgroundColor: active ? 'var(--accent-soft)' : 'var(--bg-elevated)',
+                                borderColor: active ? 'var(--accent)' : 'var(--border-subtle)',
+                                color: active ? 'var(--accent-deep)' : 'var(--ink-secondary)',
+                              }}
+                            >
+                              <span
+                                className="w-2.5 h-2.5 rounded-full border shrink-0"
+                                style={{
+                                  backgroundColor: t.ui.canvas,
+                                  borderColor: t.ui.inkPrimary,
+                                }}
+                              />
+                              <span>{t.label}</span>
+                            </button>
+                          )
+                        })}
+                      </div>
+                    </div>
+
+                    {/* Furigana Controls */}
+                    <div className="space-y-field">
+                      <div className="font-semibold flex items-center justify-between">
+                        <span>Furigana</span>
+                        <span className="text-[10px]" style={{ color: 'var(--ink-tertiary)' }}>
+                          Hotkey: F
+                        </span>
+                      </div>
+                      <div className="grid grid-cols-2 gap-1.5">
+                        {FURIGANA_MODES.map((m) => {
+                          const active = appearance.furiganaMode === m.id
+                          return (
+                            <button
+                              key={m.id}
+                              type="button"
+                              onClick={() => setBookFuriganaMode(m.id)}
+                              className="py-1.5 px-2 rounded-ui-control text-[11px] font-medium border cursor-pointer"
+                              style={{
+                                backgroundColor: active ? 'var(--accent-soft)' : 'var(--bg-elevated)',
+                                borderColor: active ? 'var(--accent)' : 'var(--border-subtle)',
+                                color: active ? 'var(--accent-deep)' : 'var(--ink-secondary)',
+                              }}
+                            >
+                              {m.label}
+                            </button>
+                          )
+                        })}
+                      </div>
+
+                      <label className="flex items-center justify-between pt-1 cursor-pointer">
+                        <span className="flex items-center gap-1.5">
+                          <Sparkles className="w-3.5 h-3.5" style={{ color: 'var(--accent-deep)' }} />
+                          <span>Dynamic Auto-Furigana</span>
+                        </span>
+                        <input
+                          type="checkbox"
+                          checked={appearance.autoFurigana}
+                          onChange={(e) => setBookAutoFurigana(e.target.checked)}
+                          className="w-4 h-4 cursor-pointer"
+                        />
+                      </label>
+                    </div>
+
+                    {/* Layout Flow */}
+                    <div className="space-y-field">
+                      <span className="font-semibold block">Reading Flow</span>
+                      <div className="grid grid-cols-2 gap-1.5">
+                        {(['paginated', 'scrolled'] as const).map((f) => (
+                          <button
+                            key={f}
+                            type="button"
+                            onClick={() => setBookFlow(f)}
+                            className="py-1.5 rounded-ui-control text-[11px] font-medium border capitalize cursor-pointer"
+                            style={{
+                              backgroundColor:
+                                appearance.flow === f ? 'var(--accent-soft)' : 'var(--bg-elevated)',
+                              borderColor:
+                                appearance.flow === f ? 'var(--accent)' : 'var(--border-subtle)',
+                              color:
+                                appearance.flow === f
+                                  ? 'var(--accent-deep)'
+                                  : 'var(--ink-secondary)',
+                            }}
+                          >
+                            {f}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    <TypographyControls
+                      idPrefix="reader"
+                      layout="sidebar"
+                      fontFamily={appearance.fontFamily}
+                      onFontFamilyChange={setBookFontFamily}
+                      fontSizePx={appearance.fontSizePx}
+                      onFontSizePxChange={setBookFontSizePx}
+                      lineHeight={appearance.lineHeight}
+                      onLineHeightChange={setBookLineHeight}
+                    />
+
+                    {hasAppearanceOverrides && (
+                      <button
+                        type="button"
+                        onClick={resetBookAppearance}
+                        className="w-full py-2 px-3 rounded-ui-control text-[11px] font-medium border cursor-pointer hover:opacity-85"
+                        style={{
+                          backgroundColor: 'var(--bg-elevated)',
+                          borderColor: 'var(--border-strong)',
+                          color: 'var(--ink-secondary)',
+                        }}
+                      >
+                        Reset to Global Defaults
+                      </button>
+                    )}
+                  </div>
+                )}
+
+                {activeRightDrawer === 'search' && (
+                  <div className="space-y-group">
+                    <form onSubmit={handleInBookSearch} className="flex gap-1.5">
+                      <div className="relative flex-1 min-w-0">
+                        <input
+                          ref={searchInputRef}
+                          type="text"
+                          aria-label="Search in book"
+                          value={searchQuery}
+                          onChange={(e) => setSearchQuery(e.target.value)}
+                          className="w-full pl-2.5 pr-7 py-1.5 rounded-ui-control text-xs border outline-none"
+                          style={{
+                            backgroundColor: 'var(--bg-elevated)',
+                            borderColor: 'var(--border-subtle)',
+                          }}
+                        />
+                        {(searchQuery.length > 0 ||
+                          activeSearchQuery.length > 0 ||
+                          searchResults.length > 0) && (
+                          <ClearSearchButton
+                            onClear={handleClearSearch}
+                            className="absolute right-1.5 top-1/2 -translate-y-1/2"
+                          />
+                        )}
+                      </div>
+                      <button
+                        type="submit"
+                        className="px-3 py-1.5 rounded-ui-control text-xs font-medium border cursor-pointer shrink-0"
+                        style={{
+                          backgroundColor: 'var(--accent-soft)',
+                          borderColor: 'var(--accent)',
+                          color: 'var(--accent-deep)',
+                        }}
+                      >
+                        Search
+                      </button>
+                    </form>
+                    {searching && (
+                      <p className="text-xs" style={{ color: 'var(--ink-tertiary)' }}>
+                        Searching chapters…
+                      </p>
+                    )}
+                    {!searching && activeSearchQuery && searchResults.length === 0 && (
+                      <p className="text-xs" style={{ color: 'var(--ink-tertiary)' }}>
+                        No matches found.
+                      </p>
+                    )}
+                    <div className="space-y-group">
+                      {searchSections.map((section) => {
+                        const isCollapsed = Boolean(collapsedSearchSections[section.key])
+                        return (
+                          <div key={section.key} className="space-y-tight">
+                            <button
+                              type="button"
+                              onClick={() => toggleSearchSection(section.key)}
+                              aria-expanded={!isCollapsed}
+                              className="w-full flex items-center gap-1.5 px-1 py-1 rounded-md text-left hover:bg-[var(--bg-subtle)] cursor-pointer transition-colors"
+                              style={{ color: 'var(--ink-secondary)' }}
+                            >
+                              {isCollapsed ? (
+                                <ChevronRight className="w-3.5 h-3.5 shrink-0" />
+                              ) : (
+                                <ChevronDown className="w-3.5 h-3.5 shrink-0" />
+                              )}
+                              <span className="text-[11px] font-semibold truncate">
+                                {section.label}
+                              </span>
+                            </button>
+                            {!isCollapsed && (
+                              <div className="space-y-tight pl-2">
+                                {section.items.map(({ item: r, flatIndex }) => {
+                                  const isActiveMatch = flatIndex === activeSearchIndex
+                                  return (
+                                    <button
+                                      key={`${r.cfi}-${flatIndex}`}
+                                      ref={(el) => {
+                                        searchResultRefs.current[flatIndex] = el
+                                      }}
+                                      type="button"
+                                      onClick={() => jumpToSearchResult(flatIndex)}
+                                      className="w-full text-left p-2.5 rounded-ui-control border text-xs leading-relaxed cursor-pointer transition-colors"
+                                      style={{
+                                        backgroundColor: isActiveMatch
+                                          ? 'var(--accent-soft)'
+                                          : 'var(--bg-elevated)',
+                                        borderColor: isActiveMatch
+                                          ? 'var(--accent)'
+                                          : 'var(--border-subtle)',
+                                      }}
+                                    >
+                                      <span style={{ color: 'var(--ink-tertiary)' }}>{r.pre}</span>
+                                      <mark
+                                        className="px-0.5 rounded font-medium"
+                                        style={{
+                                          backgroundColor: 'var(--pastel-honey-soft)',
+                                          color: 'var(--ink-primary)',
+                                        }}
+                                      >
+                                        {r.match}
+                                      </mark>
+                                      <span style={{ color: 'var(--ink-tertiary)' }}>{r.post}</span>
+                                    </button>
+                                  )
+                                })}
+                              </div>
+                            )}
+                          </div>
+                        )
+                      })}
+                    </div>
+                  </div>
+                )}
+
+                {activeRightDrawer === 'menu' && menuTab === 'names' && (
+                  <div className="space-y-group text-xs">
+                    <p className="text-[11px] leading-relaxed" style={{ color: 'var(--ink-secondary)' }}>
+                      Pin custom furigana readings for character names or ateji in this book (for example: 小鳥遊 → たかなし).
+                    </p>
+                    <form
+                      onSubmit={async (e) => {
+                        e.preventDefault()
+                        if (!overrideSurface.trim() || !overrideReading.trim()) return
+                        await upsertReadingOverride(
+                          overrideSurface.trim(),
+                          overrideReading.trim()
+                        )
+                        setOverrideSurface('')
+                        setOverrideReading('')
+                      }}
+                      className="space-y-tight"
+                    >
+                      <input
+                        type="text"
+                        value={overrideSurface}
+                        onChange={(e) => setOverrideSurface(e.target.value)}
+                        placeholder="Kanji surface (for example: 小鳥遊)"
+                        className="w-full px-2.5 py-1.5 rounded-ui-control border"
+                        style={{ backgroundColor: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}
+                      />
+                      <div className="flex gap-1.5">
+                        <input
+                          type="text"
+                          value={overrideReading}
+                          onChange={(e) => setOverrideReading(e.target.value)}
+                          placeholder="Reading (for example: たかなし)"
+                          className="flex-1 px-2.5 py-1.5 rounded-ui-control border"
+                          style={{ backgroundColor: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}
+                        />
+                        <button
+                          type="submit"
+                          aria-label="Add name reading"
+                          className="px-2.5 rounded-ui-control border cursor-pointer"
+                          style={{
+                            backgroundColor: 'var(--accent-soft)',
+                            borderColor: 'var(--accent)',
+                            color: 'var(--accent-deep)',
+                          }}
+                        >
+                          <Plus className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    </form>
+
+                    <div className="space-y-tight">
+                      {readingOverrides.map((o) => (
+                        <div
+                          key={o.surface}
+                          className="flex items-center justify-between px-2.5 py-1.5 rounded-ui-control border"
+                          style={{
+                            backgroundColor: 'var(--bg-elevated)',
+                            borderColor: 'var(--border-subtle)',
+                          }}
+                        >
+                          <span>
+                            <strong>{o.surface}</strong> → {o.customReading}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => deleteReadingOverride(o.surface)}
+                            aria-label={`Remove ${o.surface}`}
+                            className="p-1 cursor-pointer opacity-60 hover:opacity-100"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </div>
+            </aside>
+          )}
+
+          {/* FLOATING BOTTOM SEARCH SQUIRCLE: active search reminder + Prev/Next jump + Clear */}
+          {activeSearchQuery.length > 0 && (
+            <div
+              data-reader-overlay="true"
+              className="absolute bottom-1.5 left-1/2 -translate-x-1/2 z-20 flex items-center gap-1.5 max-w-[calc(100%-24px)] select-none"
+            >
+              <button
+                type="button"
+                onClick={jumpToPrevSearchMatch}
+                disabled={searchResults.length === 0}
+                aria-label="Previous search match"
+                title="Previous match"
+                className="h-8 w-8 rounded-xl border shadow-md flex items-center justify-center cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed hover:opacity-85 shrink-0"
+                style={{
+                  backgroundColor: 'var(--bg-elevated)',
+                  borderColor: 'var(--border-strong)',
+                  color: 'var(--ink-secondary)',
+                }}
+              >
+                <ChevronLeft className="w-3.5 h-3.5" />
+              </button>
+
+              <div
+                className="h-8 rounded-2xl border shadow-md flex items-center pl-2.5 pr-1.5 gap-1.5 min-w-0"
+                style={{
+                  backgroundColor: 'var(--bg-elevated)',
+                  borderColor: 'var(--border-strong)',
+                }}
+              >
+                <button
+                  type="button"
+                  onClick={() => setActiveRightDrawer('search')}
+                  title="Open Search"
+                  aria-label={`Open Search for ${activeSearchQuery}`}
+                  className="flex items-center gap-1.5 min-w-0 cursor-pointer hover:opacity-80"
+                >
+                  <SearchIcon
+                    className="w-3.5 h-3.5 shrink-0"
+                    style={{ color: 'var(--ink-tertiary)' }}
+                  />
+                  <span
+                    className="text-xs truncate max-w-[180px]"
+                    style={{ color: 'var(--ink-primary)' }}
+                  >
+                    {activeSearchQuery}
+                  </span>
+                </button>
+                <ClearSearchButton onClear={handleClearSearch} />
+              </div>
+
+              <button
+                type="button"
+                onClick={jumpToNextSearchMatch}
+                disabled={searchResults.length === 0}
+                aria-label="Next search match"
+                title="Next match"
+                className="h-8 w-8 rounded-xl border shadow-md flex items-center justify-center cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed hover:opacity-85 shrink-0"
+                style={{
+                  backgroundColor: 'var(--bg-elevated)',
+                  borderColor: 'var(--border-strong)',
+                  color: 'var(--ink-secondary)',
+                }}
+              >
+                <ChevronRight className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
+
+          <foliate-view
+            ref={viewRef as React.RefObject<HTMLElement>}
+            style={{
+              position: 'absolute',
+              inset: 0,
+              width: '100%',
+              height: '100%',
+              display: 'block',
+            }}
+          />
+        </div>
+
+        {/* Bottom Page Navigation Bar */}
+        <footer
+          className="h-11 px-bar-x border-t flex items-center justify-between gap-4 shrink-0 select-none"
+          style={{
+            backgroundColor: 'var(--bg-canvas)',
+            borderColor: 'var(--border-subtle)',
+          }}
+        >
+          <button
+            type="button"
+            onClick={() => viewRef.current?.prev()}
+            className="px-2.5 py-1 rounded-ui-control text-xs flex items-center gap-1 border cursor-pointer transition-colors hover:bg-[var(--bg-subtle)]"
+            style={{
+              backgroundColor: 'transparent',
+              borderColor: 'var(--border-subtle)',
+              color: 'var(--ink-secondary)',
+            }}
+          >
+            <ChevronLeft className="w-3.5 h-3.5" />
+            <span>Previous</span>
+          </button>
+
+          <div className="flex-1 flex items-center gap-3 max-w-xl">
+            <input
+              type="range"
+              aria-label="Reading progress scrubber"
+              min={0}
+              max={1000}
+              value={Math.round(fraction * 1000)}
+              onChange={(e) => {
+                const frac = Number(e.target.value) / 1000
+                setFraction(frac)
+                viewRef.current?.goToFraction(frac)
+              }}
+              className="w-full cursor-pointer"
+            />
+          </div>
+
+          <button
+            type="button"
+            onClick={() => viewRef.current?.next()}
+            className="px-2.5 py-1 rounded-ui-control text-xs flex items-center gap-1 border cursor-pointer transition-colors hover:bg-[var(--bg-subtle)]"
+            style={{
+              backgroundColor: 'transparent',
+              borderColor: 'var(--border-subtle)',
+              color: 'var(--ink-secondary)',
+            }}
+          >
+            <span>Next</span>
+            <ChevronRight className="w-3.5 h-3.5" />
+          </button>
+        </footer>
+      </section>
+    </div>
+  )
+}

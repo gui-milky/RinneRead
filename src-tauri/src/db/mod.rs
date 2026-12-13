@@ -1,0 +1,2221 @@
+pub mod dict_catalog;
+
+use std::collections::{HashMap, HashSet};
+use std::fs::File;
+use std::io::Read;
+use std::path::Path;
+use std::sync::Mutex;
+
+use chrono::Utc;
+use rusqlite::{params, Connection, OptionalExtension};
+use serde_json::Value;
+use uuid::Uuid;
+use zip::ZipArchive;
+
+use crate::db::dict_catalog::{
+    find_managed_spec, ManagedDictionarySpec, MANAGED_DICTIONARIES,
+};
+use crate::models::{
+    AppPreferences, AppPreferencesUpdate, Book, BookSettingsUpdate, CreateNoteInput, DictEntry,
+    DictLookupResult, GlobalVocab, ManagedDictionaryStatus, Note, ReadingOverride,
+    ReadingProgressUpdate, UpdateNoteInput, UpsertVocabInput,
+};
+use crate::nlp::deinflector::{deinflect, katakana_to_hiragana};
+
+// Must match READING_FONTS[0].value / DEFAULT_APP_PREFERENCES.fontFamily in src/theme/appearance.ts
+const DEFAULT_FONT_FAMILY: &str =
+    "\"Shippori Mincho\", \"Noto Serif JP\", \"Yu Mincho\", \"BIZ UDPMincho\", serif";
+
+pub struct UserDb {
+    conn: Mutex<Connection>,
+}
+
+impl UserDb {
+    pub fn open(path: &Path) -> Result<Self, String> {
+        let conn = Connection::open(path).map_err(|e| format!("Failed to open user.db: {e}"))?;
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA foreign_keys = ON;
+
+             CREATE TABLE IF NOT EXISTS books (
+                 book_hash TEXT PRIMARY KEY,
+                 title TEXT NOT NULL,
+                 author TEXT NOT NULL DEFAULT '',
+                 cover_data_url TEXT,
+                 file_path TEXT NOT NULL,
+                 original_dir TEXT NOT NULL DEFAULT 'rtl',
+                 force_ltr INTEGER NOT NULL DEFAULT 0,
+                 writing_mode TEXT,
+                 furigana_mode TEXT NOT NULL DEFAULT 'show',
+                 auto_furigana INTEGER NOT NULL DEFAULT 0,
+                 last_cfi TEXT,
+                 progress REAL NOT NULL DEFAULT 0.0,
+                 last_chapter TEXT,
+                 theme TEXT,
+                 font_family TEXT,
+                 font_size_px INTEGER,
+                 line_height REAL,
+                 flow TEXT,
+                 reading_time_ms INTEGER NOT NULL DEFAULT 0,
+                 added_at INTEGER NOT NULL,
+                 updated_at INTEGER NOT NULL,
+                 deleted_at INTEGER
+             );
+
+             CREATE TABLE IF NOT EXISTS app_preferences (
+                 id INTEGER PRIMARY KEY CHECK (id = 1),
+                 theme TEXT NOT NULL DEFAULT 'sepia',
+                 accent_color TEXT NOT NULL DEFAULT 'sakura',
+                 font_family TEXT NOT NULL,
+                 font_size_px INTEGER NOT NULL DEFAULT 20,
+                 line_height REAL NOT NULL DEFAULT 2.0,
+                 flow TEXT NOT NULL DEFAULT 'paginated',
+                 hover_lookup_enabled INTEGER NOT NULL DEFAULT 1,
+                 updated_at INTEGER NOT NULL
+             );
+
+             CREATE TABLE IF NOT EXISTS notes (
+                 id TEXT PRIMARY KEY,
+                 book_hash TEXT NOT NULL REFERENCES books(book_hash),
+                 cfi_range TEXT NOT NULL,
+                 chapter_title TEXT,
+                 highlight_text TEXT NOT NULL,
+                 quoted_line TEXT NOT NULL,
+                 note_body TEXT NOT NULL DEFAULT '',
+                 color TEXT NOT NULL DEFAULT 'sakura',
+                 tags_json TEXT NOT NULL DEFAULT '[]',
+                 created_at INTEGER NOT NULL,
+                 updated_at INTEGER NOT NULL,
+                 deleted_at INTEGER
+             );
+
+             CREATE INDEX IF NOT EXISTS idx_notes_book ON notes(book_hash) WHERE deleted_at IS NULL;
+
+             CREATE TABLE IF NOT EXISTS global_vocab (
+                 id TEXT PRIMARY KEY,
+                 lemma TEXT NOT NULL,
+                 reading TEXT NOT NULL,
+                 status TEXT NOT NULL DEFAULT 'learning',
+                 custom_note TEXT NOT NULL DEFAULT '',
+                 gloss_summary TEXT NOT NULL DEFAULT '',
+                 encounter_count INTEGER NOT NULL DEFAULT 1,
+                 created_at INTEGER NOT NULL,
+                 updated_at INTEGER NOT NULL,
+                 deleted_at INTEGER,
+                 UNIQUE(lemma, reading)
+             );
+
+             CREATE INDEX IF NOT EXISTS idx_vocab_lemma ON global_vocab(lemma) WHERE deleted_at IS NULL;
+
+             CREATE TABLE IF NOT EXISTS book_reading_overrides (
+                 book_hash TEXT NOT NULL REFERENCES books(book_hash),
+                 surface TEXT NOT NULL,
+                 custom_reading TEXT NOT NULL,
+                 updated_at INTEGER NOT NULL,
+                 PRIMARY KEY (book_hash, surface)
+             );",
+        )
+        .map_err(|e| format!("Failed to migrate user.db: {e}"))?;
+
+        let user_version: i32 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap_or(0);
+        if user_version < 1 {
+            conn.execute_batch(
+                "UPDATE books SET force_ltr = 0;
+                 PRAGMA user_version = 1;",
+            )
+            .map_err(|e| format!("Failed to run user.db v1 migration: {e}"))?;
+        }
+
+        if user_version < 2 {
+            let mut existing_cols = std::collections::HashSet::new();
+            {
+                let mut stmt = conn
+                    .prepare("PRAGMA table_info(books)")
+                    .map_err(|e| format!("Failed inspecting books columns: {e}"))?;
+                let cols = stmt
+                    .query_map([], |r| r.get::<_, String>(1))
+                    .map_err(|e| e.to_string())?;
+                for col in cols.flatten() {
+                    existing_cols.insert(col);
+                }
+            }
+            for (col_name, col_def) in [
+                ("theme", "TEXT"),
+                ("font_family", "TEXT"),
+                ("font_size_px", "INTEGER"),
+                ("line_height", "REAL"),
+                ("flow", "TEXT"),
+                ("reading_time_ms", "INTEGER NOT NULL DEFAULT 0"),
+            ] {
+                if !existing_cols.contains(col_name) {
+                    conn.execute(
+                        &format!("ALTER TABLE books ADD COLUMN {col_name} {col_def}"),
+                        [],
+                    )
+                    .map_err(|e| format!("Failed adding books.{col_name}: {e}"))?;
+                }
+            }
+            conn.execute_batch("PRAGMA user_version = 2;")
+                .map_err(|e| format!("Failed to run user.db v2 migration: {e}"))?;
+        }
+
+        if user_version < 3 {
+            let has_writing_mode = {
+                let mut stmt = conn
+                    .prepare("PRAGMA table_info(books)")
+                    .map_err(|e| format!("Failed inspecting books columns for v3: {e}"))?;
+                let cols = stmt
+                    .query_map([], |r| r.get::<_, String>(1))
+                    .map_err(|e| e.to_string())?;
+                let found = cols.flatten().any(|col| col == "writing_mode");
+                found
+            };
+            if !has_writing_mode {
+                conn.execute("ALTER TABLE books ADD COLUMN writing_mode TEXT", [])
+                    .map_err(|e| format!("Failed adding books.writing_mode: {e}"))?;
+            }
+            conn.execute_batch("PRAGMA user_version = 3;")
+                .map_err(|e| format!("Failed to run user.db v3 migration: {e}"))?;
+        }
+
+        if user_version < 4 {
+            let has_accent_color = {
+                let mut stmt = conn
+                    .prepare("PRAGMA table_info(app_preferences)")
+                    .map_err(|e| format!("Failed inspecting app_preferences columns for v4: {e}"))?;
+                let cols = stmt
+                    .query_map([], |r| r.get::<_, String>(1))
+                    .map_err(|e| e.to_string())?;
+                let found = cols.flatten().any(|col| col == "accent_color");
+                found
+            };
+            if !has_accent_color {
+                conn.execute(
+                    "ALTER TABLE app_preferences ADD COLUMN accent_color TEXT NOT NULL DEFAULT 'sakura'",
+                    [],
+                )
+                .map_err(|e| format!("Failed adding app_preferences.accent_color: {e}"))?;
+            }
+            conn.execute_batch("PRAGMA user_version = 4;")
+                .map_err(|e| format!("Failed to run user.db v4 migration: {e}"))?;
+        }
+
+        Ok(Self {
+            conn: Mutex::new(conn),
+        })
+    }
+
+    pub fn upsert_book(&self, book: &Book) -> Result<Book, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let now = Utc::now().timestamp_millis();
+        conn.execute(
+            "INSERT INTO books (
+                book_hash, title, author, cover_data_url, file_path, original_dir,
+                force_ltr, furigana_mode, auto_furigana, last_cfi, progress, last_chapter,
+                theme, font_family, font_size_px, line_height, flow, reading_time_ms,
+                added_at, updated_at, writing_mode, deleted_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, NULL)
+             ON CONFLICT(book_hash) DO UPDATE SET
+                title = excluded.title,
+                author = excluded.author,
+                cover_data_url = COALESCE(excluded.cover_data_url, books.cover_data_url),
+                file_path = excluded.file_path,
+                updated_at = excluded.updated_at,
+                deleted_at = NULL",
+            params![
+                book.book_hash,
+                book.title,
+                book.author,
+                book.cover_data_url,
+                book.file_path,
+                book.original_dir,
+                book.force_ltr as i32,
+                book.furigana_mode,
+                book.auto_furigana as i32,
+                book.last_cfi,
+                book.progress,
+                book.last_chapter,
+                book.theme,
+                book.font_family,
+                book.font_size_px,
+                book.line_height,
+                book.flow,
+                book.reading_time_ms,
+                if book.added_at > 0 { book.added_at } else { now },
+                now,
+                book.writing_mode,
+            ],
+        )
+        .map_err(|e| format!("upsert_book error: {e}"))?;
+
+        drop(conn);
+        self.get_book(&book.book_hash)?
+            .ok_or_else(|| "Book not found after upsert".to_string())
+    }
+
+    pub fn list_books(&self) -> Result<Vec<Book>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT book_hash, title, author, cover_data_url, file_path, original_dir,
+                        force_ltr, furigana_mode, auto_furigana, last_cfi, progress, last_chapter,
+                        theme, font_family, font_size_px, line_height, flow, reading_time_ms,
+                        added_at, updated_at, writing_mode
+                 FROM books
+                 WHERE deleted_at IS NULL
+                 ORDER BY updated_at DESC",
+            )
+            .map_err(|e| e.to_string())?;
+
+        let rows = stmt
+            .query_map([], row_to_book)
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn get_book(&self, book_hash: &str) -> Result<Option<Book>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.query_row(
+            "SELECT book_hash, title, author, cover_data_url, file_path, original_dir,
+                    force_ltr, furigana_mode, auto_furigana, last_cfi, progress, last_chapter,
+                    theme, font_family, font_size_px, line_height, flow, reading_time_ms,
+                    added_at, updated_at, writing_mode
+             FROM books
+             WHERE book_hash = ?1 AND deleted_at IS NULL",
+            params![book_hash],
+            row_to_book,
+        )
+        .optional()
+        .map_err(|e| e.to_string())
+    }
+
+    pub fn update_book_settings(&self, input: &BookSettingsUpdate) -> Result<Book, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let now = Utc::now().timestamp_millis();
+        if input.reset_appearance == Some(true) {
+            conn.execute(
+                "UPDATE books SET
+                    force_ltr = COALESCE(?2, force_ltr),
+                    writing_mode = COALESCE(?3, writing_mode),
+                    furigana_mode = COALESCE(?4, furigana_mode),
+                    auto_furigana = COALESCE(?5, auto_furigana),
+                    theme = NULL,
+                    font_family = NULL,
+                    font_size_px = NULL,
+                    line_height = NULL,
+                    flow = NULL,
+                    updated_at = ?6
+                 WHERE book_hash = ?1 AND deleted_at IS NULL",
+                params![
+                    input.book_hash,
+                    input.force_ltr.map(|v| v as i32),
+                    input.writing_mode,
+                    input.furigana_mode,
+                    input.auto_furigana.map(|v| v as i32),
+                    now,
+                ],
+            )
+            .map_err(|e| e.to_string())?;
+        } else {
+            conn.execute(
+                "UPDATE books SET
+                    force_ltr = COALESCE(?2, force_ltr),
+                    writing_mode = COALESCE(?3, writing_mode),
+                    furigana_mode = COALESCE(?4, furigana_mode),
+                    auto_furigana = COALESCE(?5, auto_furigana),
+                    theme = COALESCE(?6, theme),
+                    font_family = COALESCE(?7, font_family),
+                    font_size_px = COALESCE(?8, font_size_px),
+                    line_height = COALESCE(?9, line_height),
+                    flow = COALESCE(?10, flow),
+                    updated_at = ?11
+                 WHERE book_hash = ?1 AND deleted_at IS NULL",
+                params![
+                    input.book_hash,
+                    input.force_ltr.map(|v| v as i32),
+                    input.writing_mode,
+                    input.furigana_mode,
+                    input.auto_furigana.map(|v| v as i32),
+                    input.theme,
+                    input.font_family,
+                    input.font_size_px,
+                    input.line_height,
+                    input.flow,
+                    now,
+                ],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        drop(conn);
+        self.get_book(&input.book_hash)?
+            .ok_or_else(|| "Book not found".to_string())
+    }
+
+    pub fn update_reading_progress(&self, input: &ReadingProgressUpdate) -> Result<Book, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let now = Utc::now().timestamp_millis();
+        let delta = input.reading_time_delta_ms.unwrap_or(0).max(0);
+        conn.execute(
+            "UPDATE books SET
+                last_cfi = ?2,
+                progress = ?3,
+                last_chapter = COALESCE(?4, last_chapter),
+                reading_time_ms = reading_time_ms + ?5,
+                updated_at = ?6
+             WHERE book_hash = ?1 AND deleted_at IS NULL",
+            params![
+                input.book_hash,
+                input.last_cfi,
+                input.progress,
+                input.last_chapter,
+                delta,
+                now,
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+        drop(conn);
+        self.get_book(&input.book_hash)?
+            .ok_or_else(|| "Book not found".to_string())
+    }
+
+    pub fn get_app_preferences(&self) -> Result<AppPreferences, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let existing = conn
+            .query_row(
+                "SELECT theme, font_family, font_size_px, line_height, flow, hover_lookup_enabled, updated_at, accent_color
+                 FROM app_preferences WHERE id = 1",
+                [],
+                row_to_app_preferences,
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+
+        if let Some(prefs) = existing {
+            return Ok(prefs);
+        }
+
+        let now = Utc::now().timestamp_millis();
+        conn.execute(
+            "INSERT INTO app_preferences (id, theme, accent_color, font_family, font_size_px, line_height, flow, hover_lookup_enabled, updated_at)
+             VALUES (1, 'sepia', 'sakura', ?1, 20, 2.0, 'paginated', 1, ?2)",
+            params![DEFAULT_FONT_FAMILY, now],
+        )
+        .map_err(|e| e.to_string())?;
+
+        conn.query_row(
+            "SELECT theme, font_family, font_size_px, line_height, flow, hover_lookup_enabled, updated_at, accent_color
+             FROM app_preferences WHERE id = 1",
+            [],
+            row_to_app_preferences,
+        )
+        .map_err(|e| e.to_string())
+    }
+
+    pub fn update_app_preferences(&self, input: &AppPreferencesUpdate) -> Result<AppPreferences, String> {
+        let _ = self.get_app_preferences()?;
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let now = Utc::now().timestamp_millis();
+        conn.execute(
+            "UPDATE app_preferences SET
+                theme = COALESCE(?1, theme),
+                font_family = COALESCE(?2, font_family),
+                font_size_px = COALESCE(?3, font_size_px),
+                line_height = COALESCE(?4, line_height),
+                flow = COALESCE(?5, flow),
+                hover_lookup_enabled = COALESCE(?6, hover_lookup_enabled),
+                accent_color = COALESCE(?7, accent_color),
+                updated_at = ?8
+             WHERE id = 1",
+            params![
+                input.theme,
+                input.font_family,
+                input.font_size_px,
+                input.line_height,
+                input.flow,
+                input.hover_lookup_enabled.map(|v| v as i32),
+                input.accent_color,
+                now,
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+
+        conn.query_row(
+            "SELECT theme, font_family, font_size_px, line_height, flow, hover_lookup_enabled, updated_at, accent_color
+             FROM app_preferences WHERE id = 1",
+            [],
+            row_to_app_preferences,
+        )
+        .map_err(|e| e.to_string())
+    }
+
+    pub fn delete_book(&self, book_hash: &str) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let now = Utc::now().timestamp_millis();
+        conn.execute(
+            "UPDATE books SET deleted_at = ?2, cover_data_url = NULL, updated_at = ?2 WHERE book_hash = ?1",
+            params![book_hash, now],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn create_note(&self, input: &CreateNoteInput) -> Result<Note, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let id = Uuid::new_v4().to_string();
+        let now = Utc::now().timestamp_millis();
+        let tags_json = serde_json::to_string(&input.tags).unwrap_or_else(|_| "[]".to_string());
+        conn.execute(
+            "INSERT INTO notes (
+                id, book_hash, cfi_range, chapter_title, highlight_text, quoted_line,
+                note_body, color, tags_json, created_at, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10)",
+            params![
+                id,
+                input.book_hash,
+                input.cfi_range,
+                input.chapter_title,
+                input.highlight_text,
+                input.quoted_line,
+                input.note_body,
+                input.color,
+                tags_json,
+                now,
+            ],
+        )
+        .map_err(|e| format!("create_note error: {e}"))?;
+
+        let book_title: Option<String> = conn
+            .query_row(
+                "SELECT title FROM books WHERE book_hash = ?1",
+                params![input.book_hash],
+                |r| r.get(0),
+            )
+            .optional()
+            .unwrap_or(None);
+
+        Ok(Note {
+            id,
+            book_hash: input.book_hash.clone(),
+            book_title,
+            cfi_range: input.cfi_range.clone(),
+            chapter_title: input.chapter_title.clone(),
+            highlight_text: input.highlight_text.clone(),
+            quoted_line: input.quoted_line.clone(),
+            note_body: input.note_body.clone(),
+            color: input.color.clone(),
+            tags: input.tags.clone(),
+            created_at: now,
+            updated_at: now,
+        })
+    }
+
+    pub fn update_note(&self, input: &UpdateNoteInput) -> Result<Note, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let now = Utc::now().timestamp_millis();
+        let tags_json = input
+            .tags
+            .as_ref()
+            .map(|t| serde_json::to_string(t).unwrap_or_else(|_| "[]".to_string()));
+        conn.execute(
+            "UPDATE notes SET
+                highlight_text = COALESCE(?2, highlight_text),
+                quoted_line = COALESCE(?3, quoted_line),
+                note_body = COALESCE(?4, note_body),
+                color = COALESCE(?5, color),
+                tags_json = COALESCE(?6, tags_json),
+                updated_at = ?7
+             WHERE id = ?1 AND deleted_at IS NULL",
+            params![
+                input.id,
+                input.highlight_text,
+                input.quoted_line,
+                input.note_body,
+                input.color,
+                tags_json,
+                now,
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+
+        conn.query_row(
+            "SELECT n.id, n.book_hash, b.title, n.cfi_range, n.chapter_title,
+                    n.highlight_text, n.quoted_line, n.note_body, n.color,
+                    n.tags_json, n.created_at, n.updated_at
+             FROM notes n
+             LEFT JOIN books b ON b.book_hash = n.book_hash
+             WHERE n.id = ?1 AND n.deleted_at IS NULL",
+            params![input.id],
+            row_to_note,
+        )
+        .map_err(|e| e.to_string())
+    }
+
+    pub fn delete_note(&self, id: &str) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let now = Utc::now().timestamp_millis();
+        conn.execute(
+            "UPDATE notes SET deleted_at = ?2, updated_at = ?2 WHERE id = ?1",
+            params![id, now],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn list_notes(&self, book_hash: Option<&str>) -> Result<Vec<Note>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        if let Some(hash) = book_hash {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT n.id, n.book_hash, b.title, n.cfi_range, n.chapter_title,
+                            n.highlight_text, n.quoted_line, n.note_body, n.color,
+                            n.tags_json, n.created_at, n.updated_at
+                     FROM notes n
+                     LEFT JOIN books b ON b.book_hash = n.book_hash
+                     WHERE n.book_hash = ?1 AND n.deleted_at IS NULL
+                     ORDER BY n.created_at DESC",
+                )
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map(params![hash], row_to_note)
+                .map_err(|e| e.to_string())?;
+            rows.collect::<Result<Vec<_>, _>>()
+                .map_err(|e| e.to_string())
+        } else {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT n.id, n.book_hash, b.title, n.cfi_range, n.chapter_title,
+                            n.highlight_text, n.quoted_line, n.note_body, n.color,
+                            n.tags_json, n.created_at, n.updated_at
+                     FROM notes n
+                     LEFT JOIN books b ON b.book_hash = n.book_hash
+                     WHERE n.deleted_at IS NULL
+                     ORDER BY n.created_at DESC",
+                )
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map([], row_to_note)
+                .map_err(|e| e.to_string())?;
+            rows.collect::<Result<Vec<_>, _>>()
+                .map_err(|e| e.to_string())
+        }
+    }
+
+    pub fn upsert_vocab(&self, input: &UpsertVocabInput) -> Result<GlobalVocab, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let now = Utc::now().timestamp_millis();
+        let id = Uuid::new_v4().to_string();
+        let reading_hira = katakana_to_hiragana(&input.reading);
+        conn.execute(
+            "INSERT INTO global_vocab (
+                id, lemma, reading, status, custom_note, gloss_summary,
+                encounter_count, created_at, updated_at, deleted_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, ?7, ?7, NULL)
+             ON CONFLICT(lemma, reading) DO UPDATE SET
+                status = excluded.status,
+                custom_note = excluded.custom_note,
+                gloss_summary = CASE WHEN excluded.gloss_summary != '' THEN excluded.gloss_summary ELSE global_vocab.gloss_summary END,
+                encounter_count = global_vocab.encounter_count + 1,
+                updated_at = excluded.updated_at,
+                deleted_at = NULL",
+            params![
+                id,
+                input.lemma,
+                reading_hira,
+                input.status,
+                input.custom_note,
+                input.gloss_summary,
+                now,
+            ],
+        )
+        .map_err(|e| format!("upsert_vocab error: {e}"))?;
+
+        conn.query_row(
+            "SELECT id, lemma, reading, status, custom_note, gloss_summary,
+                    encounter_count, created_at, updated_at
+             FROM global_vocab
+             WHERE lemma = ?1 AND reading = ?2 AND deleted_at IS NULL",
+            params![input.lemma, reading_hira],
+            row_to_vocab,
+        )
+        .map_err(|e| e.to_string())
+    }
+
+    pub fn list_vocab(&self) -> Result<Vec<GlobalVocab>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, lemma, reading, status, custom_note, gloss_summary,
+                        encounter_count, created_at, updated_at
+                 FROM global_vocab
+                 WHERE deleted_at IS NULL
+                 ORDER BY updated_at DESC",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], row_to_vocab)
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn find_vocab_by_lemma(&self, lemma: &str) -> Result<Option<GlobalVocab>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.query_row(
+            "SELECT id, lemma, reading, status, custom_note, gloss_summary,
+                    encounter_count, created_at, updated_at
+             FROM global_vocab
+             WHERE (lemma = ?1 OR reading = ?1) AND deleted_at IS NULL
+             ORDER BY updated_at DESC
+             LIMIT 1",
+            params![lemma],
+            row_to_vocab,
+        )
+        .optional()
+        .map_err(|e| e.to_string())
+    }
+
+    pub fn delete_vocab(&self, id: &str) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let now = Utc::now().timestamp_millis();
+        conn.execute(
+            "UPDATE global_vocab SET deleted_at = ?2, updated_at = ?2 WHERE id = ?1",
+            params![id, now],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn upsert_reading_override(
+        &self,
+        book_hash: &str,
+        surface: &str,
+        custom_reading: &str,
+    ) -> Result<ReadingOverride, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let now = Utc::now().timestamp_millis();
+        let hira = katakana_to_hiragana(custom_reading);
+        conn.execute(
+            "INSERT INTO book_reading_overrides (book_hash, surface, custom_reading, updated_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(book_hash, surface) DO UPDATE SET
+                custom_reading = excluded.custom_reading,
+                updated_at = excluded.updated_at",
+            params![book_hash, surface, hira, now],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(ReadingOverride {
+            book_hash: book_hash.to_string(),
+            surface: surface.to_string(),
+            custom_reading: hira,
+            updated_at: now,
+        })
+    }
+
+    pub fn list_reading_overrides(&self, book_hash: &str) -> Result<Vec<ReadingOverride>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT book_hash, surface, custom_reading, updated_at
+                 FROM book_reading_overrides
+                 WHERE book_hash = ?1
+                 ORDER BY surface ASC",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![book_hash], |r| {
+                Ok(ReadingOverride {
+                    book_hash: r.get(0)?,
+                    surface: r.get(1)?,
+                    custom_reading: r.get(2)?,
+                    updated_at: r.get(3)?,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn delete_reading_override(&self, book_hash: &str, surface: &str) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.execute(
+            "DELETE FROM book_reading_overrides WHERE book_hash = ?1 AND surface = ?2",
+            params![book_hash, surface],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+}
+
+fn row_to_book(r: &rusqlite::Row<'_>) -> rusqlite::Result<Book> {
+    Ok(Book {
+        book_hash: r.get(0)?,
+        title: r.get(1)?,
+        author: r.get(2)?,
+        cover_data_url: r.get(3)?,
+        file_path: r.get(4)?,
+        original_dir: r.get(5)?,
+        force_ltr: r.get::<_, i32>(6)? != 0,
+        furigana_mode: r.get(7)?,
+        auto_furigana: r.get::<_, i32>(8)? != 0,
+        last_cfi: r.get(9)?,
+        progress: r.get(10)?,
+        last_chapter: r.get(11)?,
+        theme: r.get(12)?,
+        font_family: r.get(13)?,
+        font_size_px: r.get(14)?,
+        line_height: r.get(15)?,
+        flow: r.get(16)?,
+        reading_time_ms: r.get(17)?,
+        added_at: r.get(18)?,
+        updated_at: r.get(19)?,
+        writing_mode: r.get(20)?,
+    })
+}
+
+fn row_to_app_preferences(r: &rusqlite::Row<'_>) -> rusqlite::Result<AppPreferences> {
+    Ok(AppPreferences {
+        theme: r.get(0)?,
+        font_family: r.get(1)?,
+        font_size_px: r.get(2)?,
+        line_height: r.get(3)?,
+        flow: r.get(4)?,
+        hover_lookup_enabled: r.get::<_, i32>(5)? != 0,
+        updated_at: r.get(6)?,
+        accent_color: r.get(7)?,
+    })
+}
+
+fn row_to_note(r: &rusqlite::Row<'_>) -> rusqlite::Result<Note> {
+    let tags_json: String = r.get(9)?;
+    let tags: Vec<String> = serde_json::from_str(&tags_json).unwrap_or_default();
+    Ok(Note {
+        id: r.get(0)?,
+        book_hash: r.get(1)?,
+        book_title: r.get(2)?,
+        cfi_range: r.get(3)?,
+        chapter_title: r.get(4)?,
+        highlight_text: r.get(5)?,
+        quoted_line: r.get(6)?,
+        note_body: r.get(7)?,
+        color: r.get(8)?,
+        tags,
+        created_at: r.get(10)?,
+        updated_at: r.get(11)?,
+    })
+}
+
+fn row_to_vocab(r: &rusqlite::Row<'_>) -> rusqlite::Result<GlobalVocab> {
+    Ok(GlobalVocab {
+        id: r.get(0)?,
+        lemma: r.get(1)?,
+        reading: r.get(2)?,
+        status: r.get(3)?,
+        custom_note: r.get(4)?,
+        gloss_summary: r.get(5)?,
+        encounter_count: r.get(6)?,
+        created_at: r.get(7)?,
+        updated_at: r.get(8)?,
+    })
+}
+
+/// Maximum permitted uncompressed size for a Yomitan `index.json` (1 MiB).
+const MAX_DICT_INDEX_BYTES: u64 = 1024 * 1024;
+/// Maximum permitted uncompressed size for a single `term_bank_*.json` (32 MiB).
+const MAX_TERM_BANK_BYTES: u64 = 32 * 1024 * 1024;
+
+fn read_zip_text_limited<R: Read>(mut reader: R, max_bytes: u64, label: &str) -> Result<String, String> {
+    let mut buf = Vec::new();
+    let mut limited = (&mut reader).take(max_bytes + 1);
+    limited
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("Failed reading {label}: {e}"))?;
+    if buf.len() as u64 > max_bytes {
+        return Err(format!(
+            "Dictionary entry {label} exceeds safety limit of {max_bytes} bytes"
+        ));
+    }
+    String::from_utf8(buf).map_err(|e| format!("Invalid UTF-8 in {label}: {e}"))
+}
+
+// ============================================================================
+// Offline Managed Dictionary Database (Curated JMdict English)
+// ============================================================================
+
+pub struct DictDb {
+    conn: Mutex<Connection>,
+}
+
+impl DictDb {
+    pub fn open(path: &Path) -> Result<Self, String> {
+        let conn = Connection::open(path).map_err(|e| format!("Failed to open dict.db: {e}"))?;
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = NORMAL;
+
+             CREATE TABLE IF NOT EXISTS dictionaries (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 pack_id TEXT,
+                 title TEXT NOT NULL UNIQUE,
+                 revision TEXT NOT NULL DEFAULT '1',
+                 release_tag TEXT NOT NULL DEFAULT '',
+                 priority INTEGER NOT NULL DEFAULT 1,
+                 enabled INTEGER NOT NULL DEFAULT 1,
+                 updated_at INTEGER NOT NULL DEFAULT 0
+             );
+
+             CREATE TABLE IF NOT EXISTS terms (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 dict_id INTEGER NOT NULL REFERENCES dictionaries(id) ON DELETE CASCADE,
+                 expression TEXT NOT NULL,
+                 reading TEXT NOT NULL,
+                 rules TEXT NOT NULL DEFAULT '',
+                 score INTEGER NOT NULL DEFAULT 0,
+                 glossary_json TEXT NOT NULL,
+                 tags TEXT NOT NULL DEFAULT ''
+             );
+
+             CREATE INDEX IF NOT EXISTS idx_terms_expression ON terms(expression);
+             CREATE INDEX IF NOT EXISTS idx_terms_reading ON terms(reading);",
+        )
+        .map_err(|e| format!("Failed to initialize dict.db: {e}"))?;
+
+        let db = Self {
+            conn: Mutex::new(conn),
+        };
+        db.migrate_to_managed_schema()?;
+        Ok(db)
+    }
+
+    /// Migrates legacy dict.db files: drops `term_meta` (pitch/frequency), adds managed slot
+    /// columns, and purges any previously manually-imported or starter dictionaries.
+    fn migrate_to_managed_schema(&self) -> Result<(), String> {
+        let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let user_version: i32 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap_or(0);
+
+        let mut purged_anything = false;
+
+        if user_version < 1 {
+            let mut existing_cols = HashSet::new();
+            {
+                let mut stmt = conn
+                    .prepare("PRAGMA table_info(dictionaries)")
+                    .map_err(|e| format!("Failed inspecting dictionaries columns: {e}"))?;
+                let cols = stmt
+                    .query_map([], |r| r.get::<_, String>(1))
+                    .map_err(|e| e.to_string())?;
+                for col in cols.flatten() {
+                    existing_cols.insert(col);
+                }
+            }
+
+            for (col_name, col_def) in [
+                ("pack_id", "TEXT"),
+                ("release_tag", "TEXT NOT NULL DEFAULT ''"),
+                ("updated_at", "INTEGER NOT NULL DEFAULT 0"),
+            ] {
+                if !existing_cols.contains(col_name) {
+                    conn.execute(
+                        &format!("ALTER TABLE dictionaries ADD COLUMN {col_name} {col_def}"),
+                        [],
+                    )
+                    .map_err(|e| format!("Failed adding dictionaries.{col_name}: {e}"))?;
+                }
+            }
+
+            let had_term_meta: bool = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'term_meta'",
+                    [],
+                    |r| r.get::<_, i64>(0),
+                )
+                .unwrap_or(0)
+                > 0;
+
+            let tx = conn.transaction().map_err(|e| e.to_string())?;
+            tx.execute_batch(
+                "DROP INDEX IF EXISTS idx_term_meta_expr;
+                 DROP TABLE IF EXISTS term_meta;
+                 CREATE UNIQUE INDEX IF NOT EXISTS idx_dictionaries_pack_id
+                     ON dictionaries(pack_id) WHERE pack_id IS NOT NULL;",
+            )
+            .map_err(|e| format!("Failed dropping legacy term_meta table: {e}"))?;
+
+            // Purge any dictionaries not bound to a curated managed pack_id.
+            let legacy_ids: Vec<i64> = {
+                let mut stmt = tx
+                    .prepare("SELECT id, pack_id FROM dictionaries")
+                    .map_err(|e| e.to_string())?;
+                let rows = stmt
+                    .query_map([], |r| {
+                        Ok((r.get::<_, i64>(0)?, r.get::<_, Option<String>>(1)?))
+                    })
+                    .map_err(|e| e.to_string())?;
+                rows.flatten()
+                    .filter(|(_, pack_id)| {
+                        pack_id
+                            .as_deref()
+                            .and_then(find_managed_spec)
+                            .is_none()
+                    })
+                    .map(|(id, _)| id)
+                    .collect()
+            };
+
+            if had_term_meta || !legacy_ids.is_empty() {
+                purged_anything = true;
+            }
+
+            for dict_id in legacy_ids {
+                tx.execute("DELETE FROM terms WHERE dict_id = ?1", params![dict_id])
+                    .map_err(|e| e.to_string())?;
+                tx.execute("DELETE FROM dictionaries WHERE id = ?1", params![dict_id])
+                    .map_err(|e| e.to_string())?;
+            }
+
+            tx.execute_batch("PRAGMA user_version = 1;")
+                .map_err(|e| format!("Failed setting dict.db user_version = 1: {e}"))?;
+            tx.commit().map_err(|e| e.to_string())?;
+        }
+
+        if purged_anything {
+            if let Err(e) = conn.execute_batch("VACUUM;") {
+                eprintln!("Warning: dict.db VACUUM skipped after legacy purge: {e}");
+            }
+            if let Err(e) = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);") {
+                eprintln!("Warning: dict.db WAL checkpoint skipped after legacy purge: {e}");
+            }
+        }
+
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn seed_test_terms(
+        &self,
+        pack_id: &str,
+        title: &str,
+        entries: &[(&str, &str, &str, i64, &str, &[&str])],
+    ) -> i64 {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction().unwrap();
+        let now = Utc::now().timestamp_millis();
+        tx.execute(
+            "INSERT INTO dictionaries (pack_id, title, revision, release_tag, priority, enabled, updated_at)
+             VALUES (?1, ?2, 'test', '2026-01-01', 1, 1, ?3)",
+            params![pack_id, title, now],
+        )
+        .unwrap();
+        let dict_id = tx.last_insert_rowid();
+
+        {
+            let mut stmt_term = tx
+                .prepare(
+                    "INSERT INTO terms (dict_id, expression, reading, rules, score, glossary_json, tags)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                )
+                .unwrap();
+
+            for (expr, read, rules, score, tags, glosses) in entries {
+                let gloss_json = serde_json::to_string(glosses).unwrap();
+                stmt_term
+                    .execute(params![dict_id, expr, read, rules, score, gloss_json, tags])
+                    .unwrap();
+            }
+        }
+
+        tx.commit().unwrap();
+        dict_id
+    }
+
+    pub fn list_managed_dictionaries(&self) -> Result<Vec<ManagedDictionaryStatus>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let mut installed_by_pack: HashMap<String, (String, String, i64, i64)> = HashMap::new();
+        {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT d.pack_id, d.revision, d.release_tag, d.updated_at,
+                            (SELECT COUNT(*) FROM terms t WHERE t.dict_id = d.id) as term_count
+                     FROM dictionaries d
+                     WHERE d.pack_id IS NOT NULL",
+                )
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, i64>(3)?,
+                        r.get::<_, i64>(4)?,
+                    ))
+                })
+                .map_err(|e| e.to_string())?;
+            for (pack_id, revision, release_tag, updated_at, term_count) in rows.flatten() {
+                installed_by_pack.insert(pack_id, (revision, release_tag, updated_at, term_count));
+            }
+        }
+
+        let statuses = MANAGED_DICTIONARIES
+            .iter()
+            .map(|spec| {
+                if let Some((revision, release_tag, updated_at, term_count)) =
+                    installed_by_pack.get(spec.pack_id)
+                {
+                    ManagedDictionaryStatus {
+                        pack_id: spec.pack_id.to_string(),
+                        name: spec.name.to_string(),
+                        description: spec.description.to_string(),
+                        installed: true,
+                        revision: Some(revision.clone()),
+                        release_tag: if release_tag.is_empty() {
+                            None
+                        } else {
+                            Some(release_tag.clone())
+                        },
+                        latest_release_tag: None,
+                        update_available: false,
+                        term_count: *term_count,
+                        updated_at: if *updated_at > 0 {
+                            Some(*updated_at)
+                        } else {
+                            None
+                        },
+                    }
+                } else {
+                    ManagedDictionaryStatus {
+                        pack_id: spec.pack_id.to_string(),
+                        name: spec.name.to_string(),
+                        description: spec.description.to_string(),
+                        installed: false,
+                        revision: None,
+                        release_tag: None,
+                        latest_release_tag: None,
+                        update_available: false,
+                        term_count: 0,
+                        updated_at: None,
+                    }
+                }
+            })
+            .collect();
+
+        Ok(statuses)
+    }
+
+    pub fn installed_dictionary_count(&self) -> i64 {
+        let conn = match self.conn.lock() {
+            Ok(c) => c,
+            Err(_) => return 0,
+        };
+        conn.query_row(
+            "SELECT COUNT(*) FROM dictionaries WHERE pack_id IS NOT NULL",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(0)
+    }
+
+    pub fn total_terms(&self) -> i64 {
+        let conn = match self.conn.lock() {
+            Ok(c) => c,
+            Err(_) => return 0,
+        };
+        conn.query_row("SELECT COUNT(*) FROM terms", [], |r| r.get(0))
+            .unwrap_or(0)
+    }
+
+    pub fn remove_managed_dictionary(&self, pack_id: &str) -> Result<(), String> {
+        if find_managed_spec(pack_id).is_none() {
+            return Err(format!("Unknown managed dictionary pack: {pack_id}"));
+        }
+
+        let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        let existing_id: Option<i64> = tx
+            .query_row(
+                "SELECT id FROM dictionaries WHERE pack_id = ?1",
+                params![pack_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+
+        if let Some(dict_id) = existing_id {
+            tx.execute("DELETE FROM terms WHERE dict_id = ?1", params![dict_id])
+                .map_err(|e| e.to_string())?;
+            tx.execute("DELETE FROM dictionaries WHERE id = ?1", params![dict_id])
+                .map_err(|e| e.to_string())?;
+        }
+        tx.commit().map_err(|e| e.to_string())?;
+
+        if let Err(e) = conn.execute_batch("VACUUM;") {
+            eprintln!("Warning: dict.db VACUUM skipped after dictionary removal: {e}");
+        }
+        if let Err(e) = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);") {
+            eprintln!("Warning: dict.db WAL checkpoint skipped after dictionary removal: {e}");
+        }
+        Ok(())
+    }
+
+    /// Atomically installs or updates a curated dictionary slot from a downloaded Yomitan `.zip`.
+    /// Validates the archive before mutating SQLite, and rolls back if zero entries are parsed.
+    pub fn install_managed_zip<F>(
+        &self,
+        spec: &ManagedDictionarySpec,
+        release_tag: &str,
+        zip_path: &Path,
+        mut on_progress: F,
+    ) -> Result<ManagedDictionaryStatus, String>
+    where
+        F: FnMut(i64),
+    {
+        let file = File::open(zip_path).map_err(|e| format!("Failed to open archive: {e}"))?;
+        let mut archive =
+            ZipArchive::new(file).map_err(|e| format!("Invalid dictionary zip archive: {e}"))?;
+
+        let index_json: Value = {
+            let idx_file = archive
+                .by_name("index.json")
+                .map_err(|_| "Invalid dictionary archive: missing index.json".to_string())?;
+            let s = read_zip_text_limited(idx_file, MAX_DICT_INDEX_BYTES, "index.json")?;
+            serde_json::from_str(&s).map_err(|e| format!("Invalid index.json: {e}"))?
+        };
+
+        let revision = index_json
+            .get("revision")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(release_tag)
+            .to_string();
+
+        let now = Utc::now().timestamp_millis();
+
+        let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+
+        // Replace existing row for this curated slot (or matching title) atomically
+        let existing_ids: Vec<i64> = {
+            let mut stmt = tx
+                .prepare("SELECT id FROM dictionaries WHERE pack_id = ?1 OR title = ?2")
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map(params![spec.pack_id, spec.name], |r| r.get::<_, i64>(0))
+                .map_err(|e| e.to_string())?;
+            rows.flatten().collect()
+        };
+        let replaced_existing = !existing_ids.is_empty();
+        for existing_id in existing_ids {
+            tx.execute("DELETE FROM terms WHERE dict_id = ?1", params![existing_id])
+                .map_err(|e| e.to_string())?;
+            tx.execute("DELETE FROM dictionaries WHERE id = ?1", params![existing_id])
+                .map_err(|e| e.to_string())?;
+        }
+
+        tx.execute(
+            "INSERT INTO dictionaries (pack_id, title, revision, release_tag, priority, enabled, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6)",
+            params![spec.pack_id, spec.name, &revision, release_tag, spec.priority, now],
+        )
+        .map_err(|e| e.to_string())?;
+        let dict_id = tx.last_insert_rowid();
+
+        let mut term_count: i64 = 0;
+        {
+            let mut stmt_term = tx
+                .prepare(
+                    "INSERT INTO terms (dict_id, expression, reading, rules, score, glossary_json, tags)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                )
+                .map_err(|e| e.to_string())?;
+
+            for i in 0..archive.len() {
+                let entry = archive.by_index(i).map_err(|e| e.to_string())?;
+                let name = entry.name().to_string();
+                if name.starts_with("term_bank_") && name.ends_with(".json") {
+                    let content = read_zip_text_limited(entry, MAX_TERM_BANK_BYTES, &name)?;
+                    let rows: Vec<Value> = serde_json::from_str(&content)
+                        .map_err(|e| format!("Corrupt term bank {name}: {e}"))?;
+                    for row in rows {
+                        if let Some(arr) = row.as_array() {
+                            if arr.len() < 6 {
+                                continue;
+                            }
+                            let expr = arr[0].as_str().unwrap_or("").to_string();
+                            let read = arr[1].as_str().unwrap_or("").to_string();
+                            let tags = arr[2].as_str().unwrap_or("").to_string();
+                            let rules = arr[3].as_str().unwrap_or("").to_string();
+                            let score = arr[4].as_i64().unwrap_or(0);
+                            let defs = extract_yomitan_glossary(&arr[5]);
+                            if expr.is_empty() || defs.is_empty() {
+                                continue;
+                            }
+                            let defs_json =
+                                serde_json::to_string(&defs).unwrap_or_else(|_| "[]".to_string());
+                            let final_read = if read.is_empty() { expr.clone() } else { read };
+                            stmt_term
+                                .execute(params![
+                                    dict_id, expr, final_read, rules, score, defs_json, tags
+                                ])
+                                .map_err(|e| e.to_string())?;
+                            term_count += 1;
+                            if term_count % 5000 == 0 {
+                                on_progress(term_count);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if term_count == 0 {
+            return Err("Downloaded dictionary archive contained no definition entries".to_string());
+        }
+
+        on_progress(term_count);
+        tx.commit().map_err(|e| e.to_string())?;
+
+        if replaced_existing {
+            if let Err(e) = conn.execute_batch("VACUUM;") {
+                eprintln!("Warning: dict.db VACUUM skipped after dictionary update: {e}");
+            }
+            if let Err(e) = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);") {
+                eprintln!("Warning: dict.db WAL checkpoint skipped after dictionary update: {e}");
+            }
+        }
+
+        Ok(ManagedDictionaryStatus {
+            pack_id: spec.pack_id.to_string(),
+            name: spec.name.to_string(),
+            description: spec.description.to_string(),
+            installed: true,
+            revision: Some(revision),
+            release_tag: Some(release_tag.to_string()),
+            latest_release_tag: Some(release_tag.to_string()),
+            update_available: false,
+            term_count,
+            updated_at: Some(now),
+        })
+    }
+
+    /// Longest-prefix scanning + multi-step Japanese deinflection lookup.
+    pub fn lookup(&self, raw_query: &str, user_db: &UserDb) -> Result<DictLookupResult, String> {
+        let query = raw_query.trim();
+        if query.is_empty() {
+            return Ok(DictLookupResult {
+                query: String::new(),
+                matched_length: 0,
+                entries: vec![],
+                global_vocab: None,
+            });
+        }
+
+        let chars: Vec<char> = query.chars().take(16).collect();
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+
+        let mut all_entries: Vec<DictEntry> = Vec::new();
+        let mut entry_index: HashMap<(String, String, String), usize> = HashMap::new();
+        let mut best_matched_len: usize = 0;
+
+        // Scan prefixes from longest down to 1 character and stop at the longest matching surface
+        for len in (1..=chars.len()).rev() {
+            let slice: String = chars[..len].iter().collect();
+            let hira_slice = katakana_to_hiragana(&slice);
+            let mut candidates = deinflect(&slice);
+            if hira_slice != slice {
+                for c in deinflect(&hira_slice) {
+                    if !candidates.iter().any(|x| x.term == c.term) {
+                        candidates.push(c);
+                    }
+                }
+            }
+
+            let mut matched_this_len = false;
+            for cand in candidates {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT t.id, d.title, t.expression, t.reading, t.rules, t.score, t.glossary_json, t.tags
+                         FROM terms t
+                         JOIN dictionaries d ON d.id = t.dict_id
+                         WHERE d.enabled = 1 AND (t.expression = ?1 OR t.reading = ?1)
+                         ORDER BY d.priority ASC, t.score DESC
+                         LIMIT 12",
+                    )
+                    .map_err(|e| e.to_string())?;
+
+                let found = stmt
+                    .query_map(params![cand.term], |r| {
+                        let glossary_json: String = r.get(6)?;
+                        let definitions: Vec<String> =
+                            serde_json::from_str(&glossary_json).unwrap_or_default();
+                        let tags_str: String = r.get(7)?;
+                        let tags: Vec<String> = tags_str
+                            .split_whitespace()
+                            .map(|s| s.to_string())
+                            .collect();
+                        Ok(DictEntry {
+                            id: r.get(0)?,
+                            dictionary_title: r.get(1)?,
+                            expression: r.get(2)?,
+                            reading: r.get(3)?,
+                            rules: r.get(4)?,
+                            score: r.get(5)?,
+                            definitions,
+                            tags,
+                            matched_surface: slice.clone(),
+                            deinflection_reasons: cand.reasons.clone(),
+                        })
+                    })
+                    .map_err(|e| e.to_string())?;
+
+                for item in found.flatten() {
+                    matched_this_len = true;
+                    let key = (
+                        item.dictionary_title.clone(),
+                        item.expression.clone(),
+                        item.reading.clone(),
+                    );
+                    if let Some(&idx) = entry_index.get(&key) {
+                        let existing = &mut all_entries[idx];
+                        for def in item.definitions {
+                            let norm = def.trim().to_lowercase();
+                            if !norm.is_empty()
+                                && !existing
+                                    .definitions
+                                    .iter()
+                                    .any(|d| d.trim().to_lowercase() == norm)
+                            {
+                                existing.definitions.push(def);
+                            }
+                        }
+                        for tag in item.tags {
+                            if !existing.tags.contains(&tag) {
+                                existing.tags.push(tag);
+                            }
+                        }
+                        if item.score > existing.score {
+                            existing.score = item.score;
+                        }
+                    } else {
+                        entry_index.insert(key, all_entries.len());
+                        all_entries.push(item);
+                    }
+                }
+            }
+
+            if matched_this_len {
+                best_matched_len = len;
+                break;
+            }
+        }
+
+        // Sort: longest matched surface first, then fewer deinflection steps, then higher score
+        all_entries.sort_by(|a, b| {
+            b.matched_surface
+                .chars()
+                .count()
+                .cmp(&a.matched_surface.chars().count())
+                .then(a.deinflection_reasons.len().cmp(&b.deinflection_reasons.len()))
+                .then(b.score.cmp(&a.score))
+        });
+
+        // Look up matching Global Vocabulary entry for top headword (or raw query)
+        let global_vocab = if let Some(top) = all_entries.first() {
+            user_db.find_vocab_by_lemma(&top.expression)?
+        } else {
+            user_db.find_vocab_by_lemma(query)?
+        };
+
+        Ok(DictLookupResult {
+            query: query.to_string(),
+            matched_length: best_matched_len,
+            entries: all_entries,
+            global_vocab,
+        })
+    }
+
+    /// Fast batch lookup helper used by fallback tokenizer when Vibrato .dic.zst is not yet installed.
+    pub fn load_known_terms_map(&self) -> HashMap<String, String> {
+        let mut map = HashMap::new();
+        let conn = match self.conn.lock() {
+            Ok(c) => c,
+            Err(_) => return map,
+        };
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT t.expression, t.reading
+             FROM terms t
+             JOIN dictionaries d ON d.id = t.dict_id
+             WHERE d.enabled = 1
+             ORDER BY d.priority ASC, t.score DESC
+             LIMIT 60000",
+        ) {
+            if let Ok(rows) = stmt.query_map([], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            }) {
+                for (expr, read) in rows.flatten() {
+                    map.entry(expr).or_insert_with(|| katakana_to_hiragana(&read));
+                }
+            }
+        }
+        map
+    }
+}
+
+fn extract_yomitan_glossary(val: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    match val {
+        Value::String(s) => {
+            let cleaned = normalize_whitespace(s);
+            if !cleaned.is_empty() {
+                out.push(cleaned);
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                out.extend(extract_yomitan_glossary(item));
+            }
+        }
+        Value::Object(map) => {
+            if let Some(content) = map.get("content") {
+                let text = normalize_whitespace(&flatten_structured_content(content));
+                if !text.is_empty() {
+                    out.push(text);
+                }
+            } else if let Some(text) = map.get("text").and_then(|v| v.as_str()) {
+                let cleaned = normalize_whitespace(text);
+                if !cleaned.is_empty() {
+                    out.push(cleaned);
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+fn flatten_structured_content(val: &Value) -> String {
+    match val {
+        Value::String(s) => s.clone(),
+        Value::Array(arr) => {
+            let parts: Vec<String> = arr
+                .iter()
+                .map(flatten_structured_content)
+                .map(|s| normalize_whitespace(&s))
+                .filter(|s| !s.is_empty())
+                .collect();
+            parts.join(" ")
+        }
+        Value::Object(map) => {
+            let tag = map.get("tag").and_then(|v| v.as_str()).unwrap_or("");
+            let data_content = map
+                .get("data")
+                .and_then(|d| d.get("content"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+
+            // Skip attribution footers, inflection/forms tables, and ruby parentheses
+            if matches!(data_content, "attribution" | "formsTable") || tag == "rp" {
+                return String::new();
+            }
+
+            if tag == "rt" {
+                let rt = map
+                    .get("content")
+                    .map(flatten_structured_content)
+                    .map(|s| normalize_whitespace(&s))
+                    .unwrap_or_default();
+                return if rt.is_empty() {
+                    String::new()
+                } else {
+                    format!("({rt})")
+                };
+            }
+
+            // Format structured-content lists (JMdict glossary senses, notes, references) cleanly
+            if matches!(tag, "ul" | "ol") {
+                if let Some(items) = map.get("content") {
+                    let list_items = extract_list_items(items);
+                    if !list_items.is_empty() {
+                        let joined = list_items.join("; ");
+                        return if data_content == "notes" {
+                            format!("({joined})")
+                        } else {
+                            joined
+                        };
+                    }
+                }
+                return String::new();
+            }
+
+            if let Some(content) = map.get("content") {
+                flatten_structured_content(content)
+            } else {
+                String::new()
+            }
+        }
+        _ => String::new(),
+    }
+}
+
+fn extract_list_items(val: &Value) -> Vec<String> {
+    match val {
+        Value::Array(arr) => arr
+            .iter()
+            .map(flatten_structured_content)
+            .map(|s| normalize_whitespace(&s))
+            .filter(|s| !s.is_empty())
+            .collect(),
+        other => {
+            let text = normalize_whitespace(&flatten_structured_content(other));
+            if text.is_empty() {
+                vec![]
+            } else {
+                vec![text]
+            }
+        }
+    }
+}
+
+fn normalize_whitespace(input: &str) -> String {
+    let collapsed = input.split_whitespace().collect::<Vec<_>>().join(" ");
+    collapsed
+        .replace(" ;", ";")
+        .replace(" ,", ",")
+        .replace("( ", "(")
+        .replace(" )", ")")
+        .trim()
+        .to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn user_db_crud_and_vocab_upsert() {
+        let dir = tempdir().unwrap();
+        let db = UserDb::open(&dir.path().join("user.db")).unwrap();
+
+        let book = Book {
+            book_hash: "abc123".into(),
+            title: "春の古書店".into(),
+            author: "テスト著者".into(),
+            cover_data_url: None,
+            file_path: "book.epub".into(),
+            original_dir: "rtl".into(),
+            force_ltr: false,
+            writing_mode: None,
+            furigana_mode: "show".into(),
+            auto_furigana: false,
+            last_cfi: None,
+            progress: 0.0,
+            last_chapter: None,
+            theme: None,
+            font_family: None,
+            font_size_px: None,
+            line_height: None,
+            flow: None,
+            reading_time_ms: 0,
+            added_at: 0,
+            updated_at: 0,
+        };
+        db.upsert_book(&book).unwrap();
+        assert_eq!(db.list_books().unwrap().len(), 1);
+
+        let note = db
+            .create_note(&CreateNoteInput {
+                book_hash: "abc123".into(),
+                cfi_range: "epubcfi(/6/4!/4/2/1:0,/4/2/1:5)".into(),
+                chapter_title: Some("第一章".into()),
+                highlight_text: "木漏れ日".into(),
+                quoted_line: "窓から優しい木漏れ日が差し込んでいた。".into(),
+                note_body: "Sunlight filtering through leaves".into(),
+                color: "matcha".into(),
+                tags: vec!["nature".into()],
+            })
+            .unwrap();
+        assert_eq!(note.highlight_text, "木漏れ日");
+        assert_eq!(db.list_notes(Some("abc123")).unwrap().len(), 1);
+
+        let v1 = db
+            .upsert_vocab(&UpsertVocabInput {
+                lemma: "食べる".into(),
+                reading: "タベル".into(),
+                status: "learning".into(),
+                custom_note: "to eat".into(),
+                gloss_summary: "to eat".into(),
+            })
+            .unwrap();
+        assert_eq!(v1.reading, "たべる");
+        assert_eq!(v1.encounter_count, 1);
+
+        let v2 = db
+            .upsert_vocab(&UpsertVocabInput {
+                lemma: "食べる".into(),
+                reading: "たべる".into(),
+                status: "known".into(),
+                custom_note: "mastered!".into(),
+                gloss_summary: "".into(),
+            })
+            .unwrap();
+        assert_eq!(v2.encounter_count, 2);
+        assert_eq!(v2.status, "known");
+        assert_eq!(v2.gloss_summary, "to eat");
+    }
+
+    #[test]
+    fn dict_db_starts_empty_and_migrates_legacy_term_meta_and_manual_dicts() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("dict.db");
+
+        // Simulate a legacy v0 dict.db containing manually imported dicts + term_meta table
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE dictionaries (
+                     id INTEGER PRIMARY KEY AUTOINCREMENT,
+                     title TEXT NOT NULL UNIQUE,
+                     revision TEXT NOT NULL DEFAULT '1',
+                     priority INTEGER NOT NULL DEFAULT 100,
+                     enabled INTEGER NOT NULL DEFAULT 1
+                 );
+                 CREATE TABLE terms (
+                     id INTEGER PRIMARY KEY AUTOINCREMENT,
+                     dict_id INTEGER NOT NULL,
+                     expression TEXT NOT NULL,
+                     reading TEXT NOT NULL,
+                     rules TEXT NOT NULL DEFAULT '',
+                     score INTEGER NOT NULL DEFAULT 0,
+                     glossary_json TEXT NOT NULL,
+                     tags TEXT NOT NULL DEFAULT ''
+                 );
+                 CREATE TABLE term_meta (
+                     id INTEGER PRIMARY KEY AUTOINCREMENT,
+                     dict_id INTEGER NOT NULL,
+                     expression TEXT NOT NULL,
+                     reading TEXT NOT NULL DEFAULT '',
+                     mode TEXT NOT NULL,
+                     data_json TEXT NOT NULL
+                 );
+                 INSERT INTO dictionaries (id, title, revision, priority, enabled)
+                 VALUES (1, 'Manual Jitendex', '1', 1, 1), (2, 'Kanjium Pitch', '1', 1, 1);
+                 INSERT INTO terms (dict_id, expression, reading, glossary_json)
+                 VALUES (1, '食べる', 'たべる', '[\"to eat\"]');
+                 INSERT INTO term_meta (dict_id, expression, reading, mode, data_json)
+                 VALUES (2, '食べる', 'たべる', 'pitch', '{\"pitches\":[{\"position\":2}]}');",
+            )
+            .unwrap();
+        }
+
+        let user_db = UserDb::open(&dir.path().join("user.db")).unwrap();
+        let dict_db = DictDb::open(&db_path).unwrap();
+
+        let statuses = dict_db.list_managed_dictionaries().unwrap();
+        assert_eq!(statuses.len(), 1);
+        assert_eq!(statuses[0].pack_id, dict_catalog::JMDICT_EN_PACK_ID);
+        assert!(!statuses[0].installed);
+        assert_eq!(statuses[0].term_count, 0);
+        assert_eq!(dict_db.total_terms(), 0);
+        assert_eq!(dict_db.installed_dictionary_count(), 0);
+
+        // Verify legacy term_meta table was dropped
+        {
+            let conn = dict_db.conn.lock().unwrap();
+            let meta_exists: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'term_meta'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(meta_exists, 0);
+        }
+
+        let res = dict_db.lookup("食べる", &user_db).unwrap();
+        assert!(res.entries.is_empty());
+        assert_eq!(res.matched_length, 0);
+    }
+
+    #[test]
+    fn dict_db_install_managed_zip_is_atomic_and_extracts_structured_content() {
+        use std::io::Write;
+        let dir = tempdir().unwrap();
+        let user_db = UserDb::open(&dir.path().join("user.db")).unwrap();
+        let dict_db = DictDb::open(&dir.path().join("dict.db")).unwrap();
+        let spec = find_managed_spec(dict_catalog::JMDICT_EN_PACK_ID).unwrap();
+
+        let zip_path = dir.path().join("JMdict_english.zip");
+        {
+            let file = File::create(&zip_path).unwrap();
+            let mut zip = zip::ZipWriter::new(file);
+            let options = zip::write::SimpleFileOptions::default();
+
+            zip.start_file("index.json", options).unwrap();
+            zip.write_all(br#"{"title":"JMdict","revision":"2026-04-01"}"#)
+                .unwrap();
+
+            zip.start_file("term_bank_1.json", options).unwrap();
+            let term_bank = serde_json::json!([
+                [
+                    "食べる",
+                    "たべる",
+                    "v1 vt",
+                    "v1",
+                    950,
+                    [
+                        {
+                            "type": "structured-content",
+                            "content": [
+                                {
+                                    "tag": "ul",
+                                    "data": { "content": "glossary" },
+                                    "content": [
+                                        { "tag": "li", "content": "to eat" },
+                                        { "tag": "li", "content": "to consume" }
+                                    ]
+                                },
+                                {
+                                    "tag": "ul",
+                                    "data": { "content": "notes" },
+                                    "content": [
+                                        { "tag": "li", "content": "common verb" }
+                                    ]
+                                },
+                                {
+                                    "tag": "div",
+                                    "data": { "content": "attribution" },
+                                    "content": "EDRDG"
+                                }
+                            ]
+                        }
+                    ],
+                    1,
+                    ""
+                ]
+            ]);
+            zip.write_all(term_bank.to_string().as_bytes()).unwrap();
+            zip.finish().unwrap();
+        }
+
+        let status = dict_db
+            .install_managed_zip(spec, "2026-04-01", &zip_path, |_| {})
+            .unwrap();
+        assert!(status.installed);
+        assert_eq!(status.release_tag.as_deref(), Some("2026-04-01"));
+        assert_eq!(status.term_count, 1);
+
+        let res = dict_db.lookup("食べなかった", &user_db).unwrap();
+        assert_eq!(res.entries.len(), 1);
+        assert_eq!(res.entries[0].expression, "食べる");
+        assert_eq!(
+            res.entries[0].definitions,
+            vec!["to eat; to consume (common verb)"]
+        );
+
+        // Corrupt zip must fail without wiping the previously installed dictionary
+        let corrupt_zip = dir.path().join("corrupt.zip");
+        std::fs::write(&corrupt_zip, b"not a zip").unwrap();
+        assert!(dict_db
+            .install_managed_zip(spec, "2026-04-02", &corrupt_zip, |_| {})
+            .is_err());
+        assert_eq!(dict_db.total_terms(), 1);
+        let statuses = dict_db.list_managed_dictionaries().unwrap();
+        assert!(statuses[0].installed);
+        assert_eq!(statuses[0].release_tag.as_deref(), Some("2026-04-01"));
+    }
+
+    #[test]
+    fn dict_db_remove_reclaims_disk_space_and_truncates_wal() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("dict.db");
+        let wal_path = dir.path().join("dict.db-wal");
+        let dict_db = DictDb::open(&db_path).unwrap();
+
+        let owned_terms: Vec<(String, String, String)> = (0..2000)
+            .map(|i| {
+                (
+                    format!("語彙{i:04}"),
+                    format!("ごい{i:04}"),
+                    format!("Detailed dictionary definition gloss entry number {i} with extra text for storage testing"),
+                )
+            })
+            .collect();
+        let gloss_slices: Vec<[&str; 1]> = owned_terms.iter().map(|(_, _, g)| [g.as_str()]).collect();
+        let entries: Vec<(&str, &str, &str, i64, &str, &[&str])> = owned_terms
+            .iter()
+            .zip(gloss_slices.iter())
+            .map(|((expr, read, _), gloss)| {
+                (
+                    expr.as_str(),
+                    read.as_str(),
+                    "n",
+                    500,
+                    "n",
+                    gloss.as_slice(),
+                )
+            })
+            .collect();
+
+        dict_db.seed_test_terms(dict_catalog::JMDICT_EN_PACK_ID, "JMdict (English)", &entries);
+        let size_before = std::fs::metadata(&db_path).map(|m| m.len()).unwrap_or(0)
+            + std::fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0);
+        assert!(
+            size_before > 200_000,
+            "expected populated dict.db + wal > 200 KB, got {size_before}"
+        );
+
+        dict_db
+            .remove_managed_dictionary(dict_catalog::JMDICT_EN_PACK_ID)
+            .unwrap();
+
+        assert_eq!(dict_db.installed_dictionary_count(), 0);
+        assert_eq!(dict_db.total_terms(), 0);
+
+        let db_after = std::fs::metadata(&db_path).map(|m| m.len()).unwrap_or(0);
+        let wal_after = std::fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0);
+        assert_eq!(wal_after, 0, "expected dict.db-wal to be truncated to 0 bytes");
+        assert!(
+            db_after < size_before / 3,
+            "expected dict.db to shrink significantly after VACUUM (before={size_before}, after={db_after})"
+        );
+    }
+
+    #[test]
+    fn dict_db_deinflection_lookup_resolves_conjugated_forms() {
+        let dir = tempdir().unwrap();
+        let user_db = UserDb::open(&dir.path().join("user.db")).unwrap();
+        let dict_db = DictDb::open(&dir.path().join("dict.db")).unwrap();
+        dict_db.seed_test_terms(
+            dict_catalog::JMDICT_EN_PACK_ID,
+            "JMdict (English)",
+            &[("食べる", "たべる", "v1", 950, "v1 vt", &["to eat"])],
+        );
+
+        let res = dict_db.lookup("食べられなかったんです", &user_db).unwrap();
+        assert!(!res.entries.is_empty());
+        assert_eq!(res.entries[0].expression, "食べる");
+        assert_eq!(res.entries[0].reading, "たべる");
+    }
+
+    #[test]
+    fn dict_db_lookup_stops_at_longest_match_without_subword_pollution() {
+        let dir = tempdir().unwrap();
+        let user_db = UserDb::open(&dir.path().join("user.db")).unwrap();
+        let dict_db = DictDb::open(&dir.path().join("dict.db")).unwrap();
+        dict_db.seed_test_terms(
+            dict_catalog::JMDICT_EN_PACK_ID,
+            "JMdict (English)",
+            &[
+                ("古書店", "こしょてん", "n", 810, "n", &["secondhand bookstore"]),
+                ("古書", "こしょ", "n", 700, "n", &["old books"]),
+                ("古", "ふる", "n", 600, "n", &["old"]),
+            ],
+        );
+
+        let res = dict_db.lookup("古書店", &user_db).unwrap();
+        assert_eq!(res.matched_length, 3);
+        assert!(!res.entries.is_empty());
+        assert!(res.entries.iter().all(|e| e.matched_surface == "古書店"));
+        assert!(!res
+            .entries
+            .iter()
+            .any(|e| e.expression == "古書" || e.expression == "古"));
+    }
+
+    #[test]
+    fn dict_db_lookup_merges_duplicate_rows_from_same_dictionary() {
+        let dir = tempdir().unwrap();
+        let user_db = UserDb::open(&dir.path().join("user.db")).unwrap();
+        let dict_db = DictDb::open(&dir.path().join("dict.db")).unwrap();
+        dict_db.seed_test_terms(
+            dict_catalog::JMDICT_EN_PACK_ID,
+            "JMdict (English)",
+            &[
+                ("合体", "がったい", "vs", 500, "n", &["union", "combination"]),
+                ("合体", "がったい", "vs", 650, "vs", &["combination", "fusion"]),
+            ],
+        );
+
+        let res = dict_db.lookup("合体", &user_db).unwrap();
+        assert_eq!(res.entries.len(), 1);
+        let entry = &res.entries[0];
+        assert_eq!(entry.score, 650);
+        assert_eq!(
+            entry.definitions,
+            vec!["combination", "fusion", "union"]
+        );
+        assert_eq!(entry.tags, vec!["vs", "n"]);
+    }
+
+    #[test]
+    fn user_db_defaults_force_ltr_false_and_migrates_legacy_rows_once() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("legacy_user.db");
+
+        // Simulate a pre-fix DB (user_version = 0) with an already-imported book stuck on force_ltr = 1
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE books (
+                     book_hash TEXT PRIMARY KEY,
+                     title TEXT NOT NULL,
+                     author TEXT NOT NULL DEFAULT '',
+                     cover_data_url TEXT,
+                     file_path TEXT NOT NULL,
+                     original_dir TEXT NOT NULL DEFAULT 'rtl',
+                     force_ltr INTEGER NOT NULL DEFAULT 1,
+                     furigana_mode TEXT NOT NULL DEFAULT 'show',
+                     auto_furigana INTEGER NOT NULL DEFAULT 0,
+                     last_cfi TEXT,
+                     progress REAL NOT NULL DEFAULT 0.0,
+                     last_chapter TEXT,
+                     added_at INTEGER NOT NULL,
+                     updated_at INTEGER NOT NULL,
+                     deleted_at INTEGER
+                 );
+                 INSERT INTO books (book_hash, title, file_path, force_ltr, added_at, updated_at)
+                 VALUES ('legacy1', '古い本', 'legacy.epub', 1, 1, 1);",
+            )
+            .unwrap();
+        }
+
+        // First open runs v0 -> v1 migration, resetting legacy force_ltr to false
+        {
+            let db = UserDb::open(&db_path).unwrap();
+            let book = db.get_book("legacy1").unwrap().unwrap();
+            assert!(!book.force_ltr, "legacy book should be migrated to force_ltr = false");
+
+            // User explicitly turns Horizontal LTR ON after migration
+            let updated = db
+                .update_book_settings(&BookSettingsUpdate {
+                    book_hash: "legacy1".into(),
+                    force_ltr: Some(true),
+                    writing_mode: Some("horizontal".into()),
+                    furigana_mode: None,
+                    auto_furigana: None,
+                    theme: None,
+                    font_family: None,
+                    font_size_px: None,
+                    line_height: None,
+                    flow: None,
+                    reset_appearance: None,
+                })
+                .unwrap();
+            assert!(updated.force_ltr);
+        }
+
+        // Re-opening must NOT overwrite the user's explicit choice
+        {
+            let db = UserDb::open(&db_path).unwrap();
+            let book = db.get_book("legacy1").unwrap().unwrap();
+            assert!(book.force_ltr, "user toggle after migration must be preserved");
+        }
+    }
+
+    #[test]
+    fn user_db_persists_app_preferences_book_appearance_overrides_and_reading_progress() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("session_user.db");
+        let db = UserDb::open(&db_path).unwrap();
+
+        let defaults = db.get_app_preferences().unwrap();
+        assert_eq!(defaults.theme, "sepia");
+        assert_eq!(defaults.accent_color, "sakura");
+        assert_eq!(defaults.font_size_px, 20);
+        assert_eq!(defaults.flow, "paginated");
+        assert!(defaults.hover_lookup_enabled);
+
+        let updated_prefs = db
+            .update_app_preferences(&AppPreferencesUpdate {
+                theme: Some("dark".into()),
+                accent_color: Some("sky".into()),
+                font_family: None,
+                font_size_px: Some(24),
+                line_height: Some(2.2),
+                flow: Some("scrolled".into()),
+                hover_lookup_enabled: Some(false),
+            })
+            .unwrap();
+        assert_eq!(updated_prefs.theme, "dark");
+        assert_eq!(updated_prefs.accent_color, "sky");
+        assert_eq!(updated_prefs.font_size_px, 24);
+        assert_eq!(updated_prefs.line_height, 2.2);
+        assert_eq!(updated_prefs.flow, "scrolled");
+        assert!(!updated_prefs.hover_lookup_enabled);
+
+        let book = Book {
+            book_hash: "book-sess".into(),
+            title: "春の古書店".into(),
+            author: "著者".into(),
+            cover_data_url: None,
+            file_path: "b.epub".into(),
+            original_dir: "rtl".into(),
+            force_ltr: false,
+            writing_mode: None,
+            furigana_mode: "show".into(),
+            auto_furigana: false,
+            last_cfi: None,
+            progress: 0.0,
+            last_chapter: None,
+            theme: None,
+            font_family: None,
+            font_size_px: None,
+            line_height: None,
+            flow: None,
+            reading_time_ms: 0,
+            added_at: 0,
+            updated_at: 0,
+        };
+        db.upsert_book(&book).unwrap();
+
+        let overridden = db
+            .update_book_settings(&BookSettingsUpdate {
+                book_hash: "book-sess".into(),
+                force_ltr: Some(true),
+                writing_mode: Some("horizontal".into()),
+                furigana_mode: None,
+                auto_furigana: None,
+                theme: Some("paper".into()),
+                font_family: Some("\"Noto Serif JP\", serif".into()),
+                font_size_px: Some(26),
+                line_height: Some(2.4),
+                flow: Some("paginated".into()),
+                reset_appearance: None,
+            })
+            .unwrap();
+        assert!(overridden.force_ltr);
+        assert_eq!(overridden.writing_mode.as_deref(), Some("horizontal"));
+        assert_eq!(overridden.theme.as_deref(), Some("paper"));
+        assert_eq!(overridden.font_size_px, Some(26));
+        assert_eq!(overridden.flow.as_deref(), Some("paginated"));
+
+        let progressed = db
+            .update_reading_progress(&ReadingProgressUpdate {
+                book_hash: "book-sess".into(),
+                last_cfi: "epubcfi(/6/4!/4/10)".into(),
+                progress: 0.42,
+                last_chapter: Some("第二章".into()),
+                reading_time_delta_ms: Some(2500),
+            })
+            .unwrap();
+        assert_eq!(progressed.last_cfi.as_deref(), Some("epubcfi(/6/4!/4/10)"));
+        assert!((progressed.progress - 0.42).abs() < 1e-6);
+        assert_eq!(progressed.last_chapter.as_deref(), Some("第二章"));
+        assert_eq!(progressed.reading_time_ms, 2500);
+
+        let reset = db
+            .update_book_settings(&BookSettingsUpdate {
+                book_hash: "book-sess".into(),
+                force_ltr: None,
+                writing_mode: None,
+                furigana_mode: None,
+                auto_furigana: None,
+                theme: None,
+                font_family: None,
+                font_size_px: None,
+                line_height: None,
+                flow: None,
+                reset_appearance: Some(true),
+            })
+            .unwrap();
+        assert!(reset.theme.is_none());
+        assert!(reset.font_family.is_none());
+        assert!(reset.font_size_px.is_none());
+        assert!(reset.line_height.is_none());
+        assert!(reset.flow.is_none());
+        assert!(reset.force_ltr);
+        assert_eq!(reset.writing_mode.as_deref(), Some("horizontal"));
+        assert_eq!(reset.last_cfi.as_deref(), Some("epubcfi(/6/4!/4/10)"));
+
+        let switched_vertical = db
+            .update_book_settings(&BookSettingsUpdate {
+                book_hash: "book-sess".into(),
+                force_ltr: Some(false),
+                writing_mode: Some("vertical".into()),
+                furigana_mode: None,
+                auto_furigana: None,
+                theme: None,
+                font_family: None,
+                font_size_px: None,
+                line_height: None,
+                flow: None,
+                reset_appearance: None,
+            })
+            .unwrap();
+        assert!(!switched_vertical.force_ltr);
+        assert_eq!(switched_vertical.writing_mode.as_deref(), Some("vertical"));
+    }
+
+    #[test]
+    fn user_db_delete_book_clears_cover_keeps_notes_and_reconnects_on_reimport() {
+        let dir = tempdir().unwrap();
+        let db = UserDb::open(&dir.path().join("user.db")).unwrap();
+        let book = Book {
+            book_hash: "deadbeef1234".into(),
+            title: "春の古書店".into(),
+            author: "著者".into(),
+            cover_data_url: Some("data:image/png;base64,AAAA".into()),
+            file_path: "deadbeef1234.epub".into(),
+            original_dir: "rtl".into(),
+            force_ltr: false,
+            writing_mode: None,
+            furigana_mode: "show".into(),
+            auto_furigana: false,
+            last_cfi: None,
+            progress: 0.25,
+            last_chapter: Some("第一章".into()),
+            theme: None,
+            font_family: None,
+            font_size_px: None,
+            line_height: None,
+            flow: None,
+            reading_time_ms: 0,
+            added_at: 0,
+            updated_at: 0,
+        };
+        db.upsert_book(&book).unwrap();
+        db.create_note(&CreateNoteInput {
+            book_hash: "deadbeef1234".into(),
+            cfi_range: "epubcfi(/6/4!/4/2)".into(),
+            chapter_title: Some("第一章".into()),
+            highlight_text: "木漏れ日".into(),
+            quoted_line: "木漏れ日が差す。".into(),
+            note_body: "Sunlight".into(),
+            color: "sakura".into(),
+            tags: vec![],
+        })
+        .unwrap();
+
+        db.delete_book("deadbeef1234").unwrap();
+        assert!(db.list_books().unwrap().is_empty());
+
+        // Cover cleared on soft-deleted row, notes remain with book title
+        {
+            let conn = db.conn.lock().unwrap();
+            let cover: Option<String> = conn
+                .query_row(
+                    "SELECT cover_data_url FROM books WHERE book_hash = 'deadbeef1234'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert!(cover.is_none());
+        }
+        let notes = db.list_notes(None).unwrap();
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].book_title.as_deref(), Some("春の古書店"));
+
+        // Re-importing the same EPUB restores the book, cover, and reconnects notes
+        let restored = db.upsert_book(&book).unwrap();
+        assert_eq!(
+            restored.cover_data_url.as_deref(),
+            Some("data:image/png;base64,AAAA")
+        );
+        assert_eq!(db.list_books().unwrap().len(), 1);
+        assert_eq!(db.list_notes(Some("deadbeef1234")).unwrap().len(), 1);
+    }
+}
