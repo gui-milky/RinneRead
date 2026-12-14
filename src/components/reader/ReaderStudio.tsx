@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useEffectEvent, useMemo, useRef, useState } from 'react'
 import {
   ArrowLeft,
+  Bookmark as BookmarkIcon,
   ChevronDown,
   ChevronLeft,
   ChevronRight,
@@ -26,6 +27,7 @@ import { useNotes } from '@/state/NotesContext'
 import { useVocab } from '@/state/VocabContext'
 import { useDictionaryLookup } from '@/hooks/useDictionaryLookup'
 import { useReadingOverrides } from '@/hooks/useReadingOverrides'
+import { useBookmarks } from '@/hooks/useBookmarks'
 import { useBookReaderSession } from '@/hooks/useBookReaderSession'
 import { backend } from '@/services/backend'
 import { buildReaderStylesheet, normalizeChapterDocument } from '@/engines/jpLtrNormalizer'
@@ -54,9 +56,19 @@ import {
   type SearchResultItem,
 } from '@/engines/readerSearch'
 import { resolveWritingMode } from '@/engines/bookAppearance'
+import {
+  BOOKMARK_EXCERPT_MAX_CHARS,
+  canonicalizeBookmarkCfi,
+  expandAnchorRangeForFlash,
+  extractBookmarkExcerptFromRange,
+  findBookmarksOnPage,
+} from '@/engines/bookmarks'
+import { sanitizeEpubLabel, sanitizeTocItems } from '@/engines/epubLabel'
 import { createWheelPaginator } from '@/engines/wheelPaginator'
 import { DictionaryPopover } from '@/components/dictionary/DictionaryPopover'
 import { TypographyControls } from '@/components/ui/TypographyControls'
+import { BookmarkPopover } from './BookmarkPopover'
+import { BookmarksPanel } from './BookmarksPanel'
 import { SelectionToolbar } from './SelectionToolbar'
 import { NOTE_COLORS, THEME_LIST } from '@/theme/appearance'
 import type {
@@ -181,12 +193,17 @@ export function ReaderStudio() {
   const { readingOverrides, upsertReadingOverride, deleteReadingOverride } = useReadingOverrides(
     activeBook?.bookHash ?? null
   )
+  const { bookmarks, createBookmark, updateBookmark, deleteBookmark } = useBookmarks(
+    activeBook?.bookHash ?? null
+  )
 
   const toggleReaderMenu = useCallback(() => {
+    setBookmarkPopoverOpen(false)
     setActiveRightDrawer((drawer) => (drawer === 'menu' ? 'none' : 'menu'))
   }, [])
 
   const toggleSearchDrawer = useCallback(() => {
+    setBookmarkPopoverOpen(false)
     setActiveRightDrawer((drawer) => (drawer === 'search' ? 'none' : 'search'))
   }, [])
 
@@ -224,8 +241,12 @@ export function ReaderStudio() {
 
   const [toc, setToc] = useState<TocItem[]>([])
   const [currentChapterLabel, setCurrentChapterLabel] = useState<string>('')
+  const [currentPageCfi, setCurrentPageCfi] = useState<string | null>(null)
+  const currentPageRangeRef = useRef<Range | null>(null)
+  const bookmarkFlashCleanupRef = useRef<(() => void) | null>(null)
   const [fraction, setFraction] = useState<number>(0)
-  const [menuTab, setMenuTab] = useState<'toc' | 'typography' | 'names'>('toc')
+  const [menuTab, setMenuTab] = useState<'toc' | 'bookmarks' | 'typography' | 'names'>('toc')
+  const [bookmarkPopoverOpen, setBookmarkPopoverOpen] = useState(false)
   const [canvasSize, setCanvasSize] = useState<{ width: number; height: number }>({
     width: 960,
     height: 640,
@@ -365,7 +386,9 @@ export function ReaderStudio() {
   )
 
   const onEscapeDismiss = useEffectEvent(() => {
-    if (dictPopoverAnchor) {
+    if (bookmarkPopoverOpen) {
+      setBookmarkPopoverOpen(false)
+    } else if (dictPopoverAnchor) {
       closeAllDictionary(true)
     } else if (activeSelection) {
       setActiveSelection(null)
@@ -378,6 +401,7 @@ export function ReaderStudio() {
   const onReaderKeyDown = useEffectEvent((e: KeyboardEvent) => {
     if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === 'f') {
       e.preventDefault()
+      setBookmarkPopoverOpen(false)
       setActiveRightDrawer('search')
       window.setTimeout(() => searchInputRef.current?.focus(), 0)
       return
@@ -651,6 +675,7 @@ export function ReaderStudio() {
 
       // Clear hover popover immediately on mousedown so drag-selection is unimpeded
       doc.addEventListener('mousedown', () => {
+        setBookmarkPopoverOpen(false)
         setMarkedVocabCursor(null, false)
         window.clearTimeout(vocabHoverOpenTimerRef.current)
         vocabHoverOpenTimerRef.current = undefined
@@ -916,9 +941,12 @@ export function ReaderStudio() {
       const detail = (e as CustomEvent).detail
       if (!detail || disposed) return
       const frac = typeof detail.fraction === 'number' ? detail.fraction : 0
-      const label = detail.tocItem?.label ?? ''
+      const label = sanitizeEpubLabel(detail.tocItem?.label)
       setFraction(frac)
       setCurrentChapterLabel(label)
+      setCurrentPageCfi(typeof detail.cfi === 'string' ? detail.cfi : null)
+      currentPageRangeRef.current = detail.range ?? null
+      setBookmarkPopoverOpen(false)
       setActiveSelection(null)
       closeAllDictionary(false)
       dismissedVocabHoverKeyRef.current = ''
@@ -977,7 +1005,7 @@ export function ReaderStudio() {
           view.close()
           return
         }
-        setToc((parsedBook.toc as TocItem[]) ?? [])
+        setToc(sanitizeTocItems(parsedBook.toc as TocItem[] | undefined))
         applyStylesToRenderer()
 
         const initialTarget =
@@ -993,6 +1021,12 @@ export function ReaderStudio() {
           return
         }
         finishRestore(view.lastLocation?.cfi ?? initialTarget ?? null)
+        if (view.lastLocation?.cfi) {
+          setCurrentPageCfi(view.lastLocation.cfi)
+        }
+        if (view.lastLocation?.range) {
+          currentPageRangeRef.current = view.lastLocation.range
+        }
         if (pendingJumpCfi) clearPendingJump()
       } catch (err) {
         console.error('Failed opening EPUB in foliate-view:', err)
@@ -1007,6 +1041,9 @@ export function ReaderStudio() {
 
     return () => {
       disposed = true
+      bookmarkFlashCleanupRef.current?.()
+      bookmarkFlashCleanupRef.current = null
+      currentPageRangeRef.current = null
       flushProgress()
       clearVocabHoverTimers()
       clearVocabHoverHighlight()
@@ -1064,7 +1101,7 @@ export function ReaderStudio() {
     searchResultRefs.current = []
   }, [cancelInFlightSearch])
 
-  // Reset search input and active search state when switching books
+  // Reset search input, active search state, and bookmark popover when switching books
   useEffect(() => {
     cancelInFlightSearch()
     setSearchQuery('')
@@ -1073,6 +1110,11 @@ export function ReaderStudio() {
     setCollapsedSearchSections({})
     setActiveSearchIndex(-1)
     searchResultRefs.current = []
+    setCurrentPageCfi(null)
+    currentPageRangeRef.current = null
+    bookmarkFlashCleanupRef.current?.()
+    bookmarkFlashCleanupRef.current = null
+    setBookmarkPopoverOpen(false)
   }, [activeBook?.bookHash, cancelInFlightSearch])
 
   // Focus search input when opening the Search sidebar
@@ -1133,7 +1175,7 @@ export function ReaderStudio() {
                 pre: item.excerpt.pre,
                 match: item.excerpt.match,
                 post: item.excerpt.post,
-                chapter: item.label || res.label || '',
+                chapter: sanitizeEpubLabel(item.label || res.label),
               })
             }
             setSearchResults([...collected])
@@ -1186,6 +1228,101 @@ export function ReaderStudio() {
     const nextIdx = getNextSearchIndex(activeSearchIndex, searchResults.length)
     if (nextIdx >= 0) jumpToSearchResult(nextIdx)
   }, [activeSearchIndex, searchResults.length, jumpToSearchResult])
+
+  const bookmarksOnCurrentPage = useMemo(
+    () => findBookmarksOnPage(bookmarks, currentPageCfi),
+    [bookmarks, currentPageCfi]
+  )
+
+  const currentPageBookmarkIds = useMemo(
+    () => new Set(bookmarksOnCurrentPage.map((b) => b.id)),
+    [bookmarksOnCurrentPage]
+  )
+
+  const handleAddBookmarkOnCurrentPage = useCallback(
+    async (title: string | null) => {
+      const rawCfi = currentPageCfi ?? viewRef.current?.lastLocation?.cfi ?? null
+      if (!rawCfi) return
+      const range = currentPageRangeRef.current ?? viewRef.current?.lastLocation?.range ?? null
+      const excerpt = extractBookmarkExcerptFromRange(range, BOOKMARK_EXCERPT_MAX_CHARS)
+      await createBookmark({
+        cfi: canonicalizeBookmarkCfi(rawCfi),
+        title,
+        excerpt,
+        chapterTitle: currentChapterLabel || null,
+        progress: fraction,
+      })
+    },
+    [currentPageCfi, currentChapterLabel, fraction, createBookmark]
+  )
+
+  const handleJumpToBookmark = useCallback(async (cfi: string) => {
+    const view = viewRef.current
+    if (!view) return
+    bookmarkFlashCleanupRef.current?.()
+    bookmarkFlashCleanupRef.current = null
+
+    const resolved = await view.goTo(cfi)
+    if (!resolved || !view.renderer) return
+
+    const content = view.renderer.getContents().find((c) => c.index === resolved.index)
+    if (!content?.doc || !content.overlayer) return
+
+    const anchorTarget = resolved.anchor?.(content.doc) ?? null
+    const flashRange = expandAnchorRangeForFlash(
+      content.doc,
+      anchorTarget,
+      BOOKMARK_EXCERPT_MAX_CHARS
+    )
+    if (!flashRange) return
+
+    const flashKey = '__rinneread-bookmark-flash__'
+    const accentColor =
+      getComputedStyle(document.documentElement).getPropertyValue('--accent').trim() || '#e89eb8'
+    let fadeTimer: number | undefined
+    let removeTimer: number | undefined
+    const overlayer = content.overlayer
+
+    overlayer.add(
+      flashKey,
+      flashRange,
+      (rects, opts) => {
+        const g = Overlayer.highlight(Array.from(rects), {
+          color: (opts?.color as string | undefined) ?? accentColor,
+        })
+        g.style.opacity = '0.45'
+        g.style.transition = 'opacity 600ms ease-out'
+        window.requestAnimationFrame(() => {
+          fadeTimer = window.setTimeout(() => {
+            g.style.opacity = '0'
+          }, 600)
+        })
+        return g
+      },
+      { color: accentColor }
+    )
+
+    const cleanup = () => {
+      window.clearTimeout(fadeTimer)
+      window.clearTimeout(removeTimer)
+      overlayer.remove(flashKey)
+    }
+
+    removeTimer = window.setTimeout(() => {
+      cleanup()
+      if (bookmarkFlashCleanupRef.current === cleanup) {
+        bookmarkFlashCleanupRef.current = null
+      }
+    }, 1250)
+
+    bookmarkFlashCleanupRef.current = cleanup
+  }, [])
+
+  const openBookmarksSidebar = useCallback(() => {
+    setBookmarkPopoverOpen(false)
+    setMenuTab('bookmarks')
+    setActiveRightDrawer('menu')
+  }, [])
 
   if (!activeBook) {
     return (
@@ -1270,6 +1407,38 @@ export function ReaderStudio() {
             </span>
             <button
               type="button"
+              data-bookmark-trigger="true"
+              onClick={() => setBookmarkPopoverOpen((open) => !open)}
+              title={
+                bookmarksOnCurrentPage.length > 0
+                  ? 'Manage page bookmark'
+                  : 'Bookmark this page'
+              }
+              aria-label="Bookmark"
+              aria-expanded={bookmarkPopoverOpen}
+              className="relative p-1.5 rounded-md flex items-center justify-center border cursor-pointer shrink-0"
+              style={{
+                backgroundColor:
+                  bookmarkPopoverOpen || bookmarksOnCurrentPage.length > 0
+                    ? 'var(--accent-soft)'
+                    : 'transparent',
+                borderColor:
+                  bookmarkPopoverOpen || bookmarksOnCurrentPage.length > 0
+                    ? 'var(--accent)'
+                    : 'var(--border-subtle)',
+                color:
+                  bookmarkPopoverOpen || bookmarksOnCurrentPage.length > 0
+                    ? 'var(--accent-deep)'
+                    : 'var(--ink-secondary)',
+              }}
+            >
+              <BookmarkIcon
+                className="w-3.5 h-3.5"
+                fill={bookmarksOnCurrentPage.length > 0 ? 'currentColor' : 'none'}
+              />
+            </button>
+            <button
+              type="button"
               onClick={toggleSearchDrawer}
               title="Search (Ctrl+F)"
               aria-label="Search"
@@ -1314,6 +1483,59 @@ export function ReaderStudio() {
 
         {/* Foliate-JS Book Surface + Non-Reflowing Floating Overlays */}
         <div ref={canvasRef} className="flex-1 relative min-h-0 overflow-hidden">
+          {/* Interactive Top-of-Page Bookmark Ribbon Indicator */}
+          {bookmarksOnCurrentPage.length > 0 && !loadingBook && !loadError && (
+            <button
+              type="button"
+              data-reader-overlay="true"
+              onClick={openBookmarksSidebar}
+              aria-label={
+                bookmarksOnCurrentPage.length > 1
+                  ? `${bookmarksOnCurrentPage.length} bookmarks on this page — open Bookmarks`
+                  : bookmarksOnCurrentPage[0].title
+                    ? `Bookmarked: ${bookmarksOnCurrentPage[0].title} — open Bookmarks`
+                    : 'Bookmarked page — open Bookmarks'
+              }
+              title={
+                bookmarksOnCurrentPage.length > 1
+                  ? `${bookmarksOnCurrentPage.length} bookmarks on this page — Open Bookmarks`
+                  : bookmarksOnCurrentPage[0].title
+                    ? `${bookmarksOnCurrentPage[0].title} — Open Bookmarks`
+                    : 'Bookmarked page — Open Bookmarks'
+              }
+              className="absolute top-0 left-5 z-20 px-0.5 pb-1 cursor-pointer transition-transform hover:translate-y-0.5"
+              style={{ color: 'var(--accent-deep)' }}
+            >
+              <svg
+                aria-hidden="true"
+                viewBox="0 0 24 38"
+                className="w-6 h-[38px] block drop-shadow-sm"
+                fill="currentColor"
+              >
+                <path d="M3 0h18v35.5l-9-6.5-9 6.5V0z" />
+              </svg>
+            </button>
+          )}
+
+          {/* Quick Bookmark Popover anchored beneath top-bar Bookmark button */}
+          {bookmarkPopoverOpen && (
+            <BookmarkPopover
+              chapterTitle={currentChapterLabel || null}
+              progress={fraction}
+              canBookmark={Boolean(
+                (currentPageCfi ?? viewRef.current?.lastLocation?.cfi) && !loadingBook && !loadError
+              )}
+              pageBookmarks={bookmarksOnCurrentPage}
+              onAddBookmark={handleAddBookmarkOnCurrentPage}
+              onUpdateBookmark={async (id, title) => {
+                await updateBookmark(id, title)
+              }}
+              onDeleteBookmark={deleteBookmark}
+              onOpenBookmarksTab={openBookmarksSidebar}
+              onClose={() => setBookmarkPopoverOpen(false)}
+            />
+          )}
+
           {loadingBook && (
             <div
               className="absolute inset-0 z-20 flex items-center justify-center text-sm"
@@ -1486,9 +1708,15 @@ export function ReaderStudio() {
                 >
                   {(
                     [
-                      { id: 'toc', label: 'Table of Contents', icon: List, fullRow: true },
-                      { id: 'typography', label: 'Typography', icon: SlidersHorizontal, fullRow: false },
-                      { id: 'names', label: 'Name Readings', icon: Languages, fullRow: false },
+                      { id: 'toc', label: 'Table of Contents', icon: List, count: null },
+                      {
+                        id: 'bookmarks',
+                        label: 'Bookmarks',
+                        icon: BookmarkIcon,
+                        count: bookmarks.length > 0 ? bookmarks.length : null,
+                      },
+                      { id: 'typography', label: 'Typography', icon: SlidersHorizontal, count: null },
+                      { id: 'names', label: 'Name Readings', icon: Languages, count: null },
                     ] as const
                   ).map((tab) => {
                     const Icon = tab.icon
@@ -1498,16 +1726,24 @@ export function ReaderStudio() {
                         key={tab.id}
                         type="button"
                         onClick={() => setMenuTab(tab.id)}
-                        className={`py-1.5 px-2.5 rounded-ui-control text-[11px] font-medium flex items-center gap-1.5 cursor-pointer ${
-                          tab.fullRow ? 'col-span-2' : ''
-                        }`}
+                        className="py-1.5 px-2.5 rounded-ui-control text-[11px] font-medium flex items-center justify-between gap-1.5 cursor-pointer"
                         style={{
                           backgroundColor: active ? 'var(--bg-elevated)' : 'transparent',
                           color: active ? 'var(--ink-primary)' : 'var(--ink-tertiary)',
                         }}
                       >
-                        <Icon className="w-3.5 h-3.5 shrink-0" />
-                        <span className="truncate">{tab.label}</span>
+                        <span className="flex items-center gap-1.5 min-w-0">
+                          <Icon className="w-3.5 h-3.5 shrink-0" />
+                          <span className="truncate">{tab.label}</span>
+                        </span>
+                        {tab.count !== null && (
+                          <span
+                            className="text-[10px] tabular-nums shrink-0"
+                            style={{ color: active ? 'var(--accent-deep)' : 'var(--ink-tertiary)' }}
+                          >
+                            {tab.count}
+                          </span>
+                        )}
                       </button>
                     )
                   })}
@@ -1517,12 +1753,6 @@ export function ReaderStudio() {
               <div className="flex-1 overflow-y-auto p-panel">
                 {activeRightDrawer === 'menu' && menuTab === 'toc' && (
                   <div className="space-y-1">
-                    <div
-                      className="text-[11px] font-medium uppercase tracking-wider mb-2"
-                      style={{ color: 'var(--ink-tertiary)' }}
-                    >
-                      目次 · Table of Contents
-                    </div>
                     {toc.length === 0 ? (
                       <p className="text-xs" style={{ color: 'var(--ink-tertiary)' }}>
                         No table of contents found.
@@ -1550,6 +1780,20 @@ export function ReaderStudio() {
                       ))
                     )}
                   </div>
+                )}
+
+                {activeRightDrawer === 'menu' && menuTab === 'bookmarks' && (
+                  <BookmarksPanel
+                    bookmarks={bookmarks}
+                    currentPageBookmarkIds={currentPageBookmarkIds}
+                    onJumpToCfi={(cfi) => {
+                      void handleJumpToBookmark(cfi)
+                    }}
+                    onUpdateBookmark={async (id, title) => {
+                      await updateBookmark(id, title)
+                    }}
+                    onDeleteBookmark={deleteBookmark}
+                  />
                 )}
 
                 {activeRightDrawer === 'menu' && menuTab === 'typography' && appearance && (

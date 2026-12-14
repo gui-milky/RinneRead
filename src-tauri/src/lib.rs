@@ -17,9 +17,10 @@ use crate::db::dict_catalog::{
 use crate::db::{DictDb, UserDb};
 use crate::epub::{delete_managed_epub_file, import_epub_file, read_managed_epub_bytes};
 use crate::models::{
-    AppPreferences, AppPreferencesUpdate, Book, BookSettingsUpdate, CreateNoteInput,
-    DictDownloadProgress, DictLookupResult, GlobalVocab, JpToken, ManagedDictionaryStatus,
-    NlpStatus, Note, ReadingOverride, ReadingProgressUpdate, UpdateNoteInput, UpsertVocabInput,
+    AppPreferences, AppPreferencesUpdate, Book, BookSettingsUpdate, Bookmark, CreateBookmarkInput,
+    CreateNoteInput, DictDownloadProgress, DictLookupResult, GlobalVocab, JpToken,
+    ManagedDictionaryStatus, NlpStatus, Note, ReadingOverride, ReadingProgressUpdate,
+    UpdateBookmarkInput, UpdateNoteInput, UpsertVocabInput,
 };
 use crate::nlp::tokenizer::TokenizerEngine;
 
@@ -182,6 +183,36 @@ fn delete_reading_override(
     state: State<'_, AppState>,
 ) -> Result<(), String> {
     state.user_db.delete_reading_override(&book_hash, &surface)
+}
+
+// ============================================================================
+// Per-Book Bookmark Commands
+// ============================================================================
+
+#[tauri::command]
+fn list_bookmarks(book_hash: String, state: State<'_, AppState>) -> Result<Vec<Bookmark>, String> {
+    state.user_db.list_bookmarks(&book_hash)
+}
+
+#[tauri::command]
+fn create_bookmark(
+    input: CreateBookmarkInput,
+    state: State<'_, AppState>,
+) -> Result<Bookmark, String> {
+    state.user_db.create_bookmark(&input)
+}
+
+#[tauri::command]
+fn update_bookmark(
+    input: UpdateBookmarkInput,
+    state: State<'_, AppState>,
+) -> Result<Bookmark, String> {
+    state.user_db.update_bookmark(&input)
+}
+
+#[tauri::command]
+fn delete_bookmark(id: String, state: State<'_, AppState>) -> Result<(), String> {
+    state.user_db.delete_bookmark(&id)
 }
 
 // ============================================================================
@@ -516,6 +547,10 @@ pub fn run() {
             list_reading_overrides,
             upsert_reading_override,
             delete_reading_override,
+            list_bookmarks,
+            create_bookmark,
+            update_bookmark,
+            delete_bookmark,
             tokenize_text,
             lookup_dictionary,
             list_managed_dictionaries,

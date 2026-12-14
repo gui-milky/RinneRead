@@ -158,6 +158,38 @@ pub struct ReadingOverride {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct Bookmark {
+    pub id: String,
+    pub book_hash: String,
+    pub cfi: String,
+    pub title: Option<String>,
+    pub excerpt: Option<String>,
+    pub chapter_title: Option<String>,
+    pub progress: f64,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateBookmarkInput {
+    pub book_hash: String,
+    pub cfi: String,
+    pub title: Option<String>,
+    pub excerpt: Option<String>,
+    pub chapter_title: Option<String>,
+    pub progress: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateBookmarkInput {
+    pub id: String,
+    pub title: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct JpToken {
     /// UTF-16 code unit offset (matches JavaScript string indices & DOM Range offsets)
     pub start: usize,

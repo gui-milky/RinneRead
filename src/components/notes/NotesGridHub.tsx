@@ -22,6 +22,7 @@ import {
   exportNotesToCsv,
   exportNotesToMarkdown,
 } from '@/engines/exportNotes'
+import { sanitizeEpubLabel } from '@/engines/epubLabel'
 import { NOTE_COLORS, NOTE_COLOR_ORDER } from '@/theme/appearance'
 import type { Note, NoteColor } from '@/types/models'
 
@@ -317,11 +318,11 @@ export function NotesGridHub() {
             <div className="flex items-start justify-between gap-3">
               <div className="flex-1 min-w-0">
                 <div className="flex items-center gap-2 mb-1.5 text-[11px]" style={{ color: 'var(--ink-tertiary)' }}>
-                  <span className="truncate">{activeNote.bookTitle || 'Book'}</span>
-                  {activeNote.chapterTitle && (
+                  <span className="truncate">{sanitizeEpubLabel(activeNote.bookTitle) || 'Book'}</span>
+                  {sanitizeEpubLabel(activeNote.chapterTitle) && (
                     <>
                       <span>·</span>
-                      <span className="truncate">{activeNote.chapterTitle}</span>
+                      <span className="truncate">{sanitizeEpubLabel(activeNote.chapterTitle)}</span>
                     </>
                   )}
                 </div>

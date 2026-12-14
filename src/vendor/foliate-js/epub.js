@@ -59,9 +59,10 @@ const ONIX5 = {
 // convert to camel case
 const camel = x => x.toLowerCase().replace(/[-:](.)/g, (_, g) => g.toUpperCase())
 
-// strip and collapse ASCII whitespace
+// strip object replacement / BOM markers and collapse ASCII whitespace
 // https://infra.spec.whatwg.org/#strip-and-collapse-ascii-whitespace
 const normalizeWhitespace = str => str ? str
+    .replace(/[\uFFFC\uFEFF]+/g, '')
     .replace(/[\t\n\f\r ]+/g, ' ')
     .replace(/^[\t\n\f\r ]+/, '')
     .replace(/[\t\n\f\r ]+$/, '') : ''

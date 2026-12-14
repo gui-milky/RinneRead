@@ -95,8 +95,9 @@ const getVisibleRange = (doc, start, end, mapRect) => {
     // first get all visible nodes
     const acceptNode = node => {
         const name = node.localName?.toLowerCase()
-        // ignore all scripts, styles, and their children
-        if (name === 'script' || name === 'style') return FILTER_REJECT
+        // ignore all scripts, styles, furigana annotations, and their children
+        if (name === 'script' || name === 'style' || name === 'rt' || name === 'rp' || name === 'rtc')
+            return FILTER_REJECT
         if (node.nodeType === 1) {
             const { left, right } = mapRect(node.getBoundingClientRect())
             // no need to check child nodes if it's completely out of view
@@ -138,7 +139,7 @@ const getVisibleRange = (doc, start, end, mapRect) => {
             if (p.right < start && q.left > start) return 0
             return q.left > start ? -1 : 1
         })
-    const endOffset = to.nodeType === 1 ? 0
+    const endOffset = to.nodeType === 1 ? to.childNodes.length
         : bisectNode(doc, to, (a, b) => {
             const p = mapRect(getBoundingClientRect(a))
             const q = mapRect(getBoundingClientRect(b))

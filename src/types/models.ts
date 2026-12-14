@@ -138,6 +138,32 @@ export interface ReadingOverride {
   updatedAt: number
 }
 
+export interface Bookmark {
+  id: string
+  bookHash: string
+  cfi: string
+  title: string | null
+  excerpt: string | null
+  chapterTitle: string | null
+  progress: number
+  createdAt: number
+  updatedAt: number
+}
+
+export interface CreateBookmarkInput {
+  bookHash: string
+  cfi: string
+  title?: string | null
+  excerpt?: string | null
+  chapterTitle?: string | null
+  progress: number
+}
+
+export interface UpdateBookmarkInput {
+  id: string
+  title: string | null
+}
+
 export interface JpToken {
   start: number
   end: number

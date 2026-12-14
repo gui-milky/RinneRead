@@ -244,7 +244,12 @@ fn parse_epub_metadata_from_bytes(
                 }
             }
             Ok(Event::Text(e)) => {
-                let txt = e.unescape().unwrap_or_default().trim().to_string();
+                let txt = e
+                    .unescape()
+                    .unwrap_or_default()
+                    .replace(['\u{FFFC}', '\u{FEFF}'], "")
+                    .trim()
+                    .to_string();
                 if !txt.is_empty() {
                     if current_tag.ends_with("title") && title.is_empty() {
                         title = txt;

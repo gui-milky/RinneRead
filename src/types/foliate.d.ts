@@ -7,11 +7,27 @@ declare module '@foliate/view.js' {
     sections: Array<{ id: string; linear?: string; cfi?: string }>
   }
 
+  export interface FoliateOverlayer {
+    add(
+      key: string,
+      range: Range | ((root: Document | ShadowRoot) => Range),
+      draw: (rects: DOMRectList | DOMRect[], options?: Record<string, unknown>) => SVGElement,
+      options?: Record<string, unknown>
+    ): void
+    remove(key: string): void
+    redraw(): void
+  }
+
   export interface FoliateRenderer extends HTMLElement {
     setStyles?(css: string): void
     setAttribute(name: string, value: string): void
-    getContents(): Array<{ index: number; doc: Document; overlayer?: unknown }>
+    getContents(): Array<{ index: number; doc: Document; overlayer?: FoliateOverlayer }>
     goTo(target: unknown): Promise<void>
+  }
+
+  export interface ResolvedNavigation {
+    index: number
+    anchor?: (doc: Document) => Range | Element | null
   }
 
   export interface FoliateLocation {
@@ -31,7 +47,7 @@ declare module '@foliate/view.js' {
     open(book: FoliateBook | File | Blob | string): Promise<void>
     close(): void
     init(opts: { lastLocation?: string; showTextStart?: boolean }): Promise<void>
-    goTo(target: string | number | { fraction: number }): Promise<unknown>
+    goTo(target: string | number | { fraction: number }): Promise<ResolvedNavigation | undefined>
     goToFraction(frac: number): Promise<void>
     prev(distance?: number): Promise<void>
     next(distance?: number): Promise<void>
@@ -71,6 +87,8 @@ declare module '@foliate/overlayer.js' {
 
 declare module '@foliate/epubcfi.js' {
   export function parse(cfi: string): unknown
+  export function collapse(cfi: string, toEnd?: boolean): string
+  export function compare(a: string, b: string): number
   export function fromRange(range: Range, filter?: (node: Node) => number): string
   export function toRange(doc: Document, parts: unknown, filter?: (node: Node) => number): Range | null
   export const defaultFilter: (node: Node) => number

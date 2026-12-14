@@ -16,9 +16,9 @@ use crate::db::dict_catalog::{
     find_managed_spec, ManagedDictionarySpec, MANAGED_DICTIONARIES,
 };
 use crate::models::{
-    AppPreferences, AppPreferencesUpdate, Book, BookSettingsUpdate, CreateNoteInput, DictEntry,
-    DictLookupResult, GlobalVocab, ManagedDictionaryStatus, Note, ReadingOverride,
-    ReadingProgressUpdate, UpdateNoteInput, UpsertVocabInput,
+    AppPreferences, AppPreferencesUpdate, Book, BookSettingsUpdate, Bookmark, CreateBookmarkInput,
+    CreateNoteInput, DictEntry, DictLookupResult, GlobalVocab, ManagedDictionaryStatus, Note,
+    ReadingOverride, ReadingProgressUpdate, UpdateBookmarkInput, UpdateNoteInput, UpsertVocabInput,
 };
 use crate::nlp::deinflector::{deinflect, katakana_to_hiragana};
 
@@ -113,7 +113,21 @@ impl UserDb {
                  custom_reading TEXT NOT NULL,
                  updated_at INTEGER NOT NULL,
                  PRIMARY KEY (book_hash, surface)
-             );",
+             );
+
+             CREATE TABLE IF NOT EXISTS bookmarks (
+                 id TEXT PRIMARY KEY,
+                 book_hash TEXT NOT NULL REFERENCES books(book_hash),
+                 cfi TEXT NOT NULL,
+                 title TEXT,
+                 excerpt TEXT,
+                 chapter_title TEXT,
+                 progress REAL NOT NULL DEFAULT 0.0,
+                 created_at INTEGER NOT NULL,
+                 updated_at INTEGER NOT NULL
+             );
+
+             CREATE INDEX IF NOT EXISTS idx_bookmarks_book ON bookmarks(book_hash);",
         )
         .map_err(|e| format!("Failed to migrate user.db: {e}"))?;
 
@@ -200,6 +214,62 @@ impl UserDb {
             }
             conn.execute_batch("PRAGMA user_version = 4;")
                 .map_err(|e| format!("Failed to run user.db v4 migration: {e}"))?;
+        }
+
+        if user_version < 5 {
+            conn.execute_batch(
+                "CREATE TABLE IF NOT EXISTS bookmarks (
+                     id TEXT PRIMARY KEY,
+                     book_hash TEXT NOT NULL REFERENCES books(book_hash),
+                     cfi TEXT NOT NULL,
+                     title TEXT,
+                     chapter_title TEXT,
+                     progress REAL NOT NULL DEFAULT 0.0,
+                     created_at INTEGER NOT NULL,
+                     updated_at INTEGER NOT NULL
+                 );
+                 CREATE INDEX IF NOT EXISTS idx_bookmarks_book ON bookmarks(book_hash);
+                 PRAGMA user_version = 5;",
+            )
+            .map_err(|e| format!("Failed to run user.db v5 migration: {e}"))?;
+        }
+
+        if user_version < 6 {
+            conn.execute_batch(
+                "UPDATE bookmarks
+                    SET chapter_title = NULLIF(TRIM(REPLACE(REPLACE(chapter_title, char(65532), ''), char(65279), '')), '')
+                  WHERE chapter_title IS NOT NULL;
+                 UPDATE notes
+                    SET chapter_title = NULLIF(TRIM(REPLACE(REPLACE(chapter_title, char(65532), ''), char(65279), '')), '')
+                  WHERE chapter_title IS NOT NULL;
+                 UPDATE books
+                    SET last_chapter = NULLIF(TRIM(REPLACE(REPLACE(last_chapter, char(65532), ''), char(65279), '')), '')
+                  WHERE last_chapter IS NOT NULL;
+                 UPDATE books
+                    SET title = TRIM(REPLACE(REPLACE(title, char(65532), ''), char(65279), '')),
+                        author = TRIM(REPLACE(REPLACE(author, char(65532), ''), char(65279), ''));
+                 PRAGMA user_version = 6;",
+            )
+            .map_err(|e| format!("Failed to run user.db v6 migration: {e}"))?;
+        }
+
+        if user_version < 7 {
+            let has_excerpt = {
+                let mut stmt = conn
+                    .prepare("PRAGMA table_info(bookmarks)")
+                    .map_err(|e| format!("Failed inspecting bookmarks columns for v7: {e}"))?;
+                let cols = stmt
+                    .query_map([], |r| r.get::<_, String>(1))
+                    .map_err(|e| e.to_string())?;
+                let found = cols.flatten().any(|col| col == "excerpt");
+                found
+            };
+            if !has_excerpt {
+                conn.execute("ALTER TABLE bookmarks ADD COLUMN excerpt TEXT", [])
+                    .map_err(|e| format!("Failed adding bookmarks.excerpt: {e}"))?;
+            }
+            conn.execute_batch("PRAGMA user_version = 7;")
+                .map_err(|e| format!("Failed to run user.db v7 migration: {e}"))?;
         }
 
         Ok(Self {
@@ -358,6 +428,7 @@ impl UserDb {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         let now = Utc::now().timestamp_millis();
         let delta = input.reading_time_delta_ms.unwrap_or(0).max(0);
+        let normalized_chapter = normalize_optional_text(input.last_chapter.as_deref());
         conn.execute(
             "UPDATE books SET
                 last_cfi = ?2,
@@ -370,7 +441,7 @@ impl UserDb {
                 input.book_hash,
                 input.last_cfi,
                 input.progress,
-                input.last_chapter,
+                normalized_chapter,
                 delta,
                 now,
             ],
@@ -467,6 +538,7 @@ impl UserDb {
         let id = Uuid::new_v4().to_string();
         let now = Utc::now().timestamp_millis();
         let tags_json = serde_json::to_string(&input.tags).unwrap_or_else(|_| "[]".to_string());
+        let normalized_chapter = normalize_optional_text(input.chapter_title.as_deref());
         conn.execute(
             "INSERT INTO notes (
                 id, book_hash, cfi_range, chapter_title, highlight_text, quoted_line,
@@ -476,7 +548,7 @@ impl UserDb {
                 id,
                 input.book_hash,
                 input.cfi_range,
-                input.chapter_title,
+                normalized_chapter,
                 input.highlight_text,
                 input.quoted_line,
                 input.note_body,
@@ -747,6 +819,127 @@ impl UserDb {
         .map_err(|e| e.to_string())?;
         Ok(())
     }
+
+    pub fn list_bookmarks(&self, book_hash: &str) -> Result<Vec<Bookmark>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, book_hash, cfi, title, excerpt, chapter_title, progress, created_at, updated_at
+                 FROM bookmarks
+                 WHERE book_hash = ?1
+                 ORDER BY progress ASC, created_at ASC",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![book_hash], row_to_bookmark)
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn create_bookmark(&self, input: &CreateBookmarkInput) -> Result<Bookmark, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let id = Uuid::new_v4().to_string();
+        let now = Utc::now().timestamp_millis();
+        let normalized_title = normalize_optional_text(input.title.as_deref());
+        let normalized_excerpt = normalize_bookmark_excerpt(input.excerpt.as_deref(), 30);
+        let normalized_chapter = normalize_optional_text(input.chapter_title.as_deref());
+        let progress = input.progress.clamp(0.0, 1.0);
+        conn.execute(
+            "INSERT INTO bookmarks (id, book_hash, cfi, title, excerpt, chapter_title, progress, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                id,
+                input.book_hash,
+                input.cfi,
+                normalized_title,
+                normalized_excerpt,
+                normalized_chapter,
+                progress,
+                now,
+                now,
+            ],
+        )
+        .map_err(|e| format!("create_bookmark error: {e}"))?;
+
+        conn.query_row(
+            "SELECT id, book_hash, cfi, title, excerpt, chapter_title, progress, created_at, updated_at
+             FROM bookmarks
+             WHERE id = ?1",
+            params![id],
+            row_to_bookmark,
+        )
+        .map_err(|e| e.to_string())
+    }
+
+    pub fn update_bookmark(&self, input: &UpdateBookmarkInput) -> Result<Bookmark, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let now = Utc::now().timestamp_millis();
+        let normalized_title = normalize_optional_text(input.title.as_deref());
+        let updated = conn
+            .execute(
+                "UPDATE bookmarks SET title = ?2, updated_at = ?3 WHERE id = ?1",
+                params![input.id, normalized_title, now],
+            )
+            .map_err(|e| format!("update_bookmark error: {e}"))?;
+        if updated == 0 {
+            return Err("Bookmark not found".to_string());
+        }
+
+        conn.query_row(
+            "SELECT id, book_hash, cfi, title, excerpt, chapter_title, progress, created_at, updated_at
+             FROM bookmarks
+             WHERE id = ?1",
+            params![input.id],
+            row_to_bookmark,
+        )
+        .map_err(|e| e.to_string())
+    }
+
+    pub fn delete_bookmark(&self, id: &str) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.execute("DELETE FROM bookmarks WHERE id = ?1", params![id])
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+}
+
+fn normalize_optional_text(raw: Option<&str>) -> Option<String> {
+    raw.map(|s| s.replace(['\u{FFFC}', '\u{FEFF}'], ""))
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn normalize_bookmark_excerpt(raw: Option<&str>, max_chars: usize) -> Option<String> {
+    let cleaned = raw?
+        .replace(['\u{FFFC}', '\u{FEFF}'], "")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if cleaned.is_empty() || max_chars == 0 {
+        return None;
+    }
+    let chars: Vec<char> = cleaned.chars().collect();
+    if chars.len() <= max_chars {
+        return Some(cleaned);
+    }
+    let keep = max_chars.saturating_sub(1);
+    let prefix: String = chars[..keep].iter().collect();
+    Some(format!("{}…", prefix.trim_end()))
+}
+
+fn row_to_bookmark(r: &rusqlite::Row<'_>) -> rusqlite::Result<Bookmark> {
+    Ok(Bookmark {
+        id: r.get(0)?,
+        book_hash: r.get(1)?,
+        cfi: r.get(2)?,
+        title: r.get(3)?,
+        excerpt: r.get(4)?,
+        chapter_title: r.get(5)?,
+        progress: r.get(6)?,
+        created_at: r.get(7)?,
+        updated_at: r.get(8)?,
+    })
 }
 
 fn row_to_book(r: &rusqlite::Row<'_>) -> rusqlite::Result<Book> {
@@ -2217,5 +2410,228 @@ mod tests {
         );
         assert_eq!(db.list_books().unwrap().len(), 1);
         assert_eq!(db.list_notes(Some("deadbeef1234")).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn user_db_bookmarks_crud_optional_titles_ordering_and_reimport() {
+        let dir = tempdir().unwrap();
+        let db = UserDb::open(&dir.path().join("user.db")).unwrap();
+        let book = Book {
+            book_hash: "bmbook001".into(),
+            title: "銀河鉄道の夜".into(),
+            author: "宮沢賢治".into(),
+            cover_data_url: None,
+            file_path: "bmbook001.epub".into(),
+            original_dir: "rtl".into(),
+            force_ltr: false,
+            writing_mode: None,
+            furigana_mode: "show".into(),
+            auto_furigana: false,
+            last_cfi: None,
+            progress: 0.0,
+            last_chapter: None,
+            theme: None,
+            font_family: None,
+            font_size_px: None,
+            line_height: None,
+            flow: None,
+            reading_time_ms: 0,
+            added_at: 0,
+            updated_at: 0,
+        };
+        db.upsert_book(&book).unwrap();
+
+        // Create untitled bookmark (whitespace-only normalizes to None)
+        let later = db
+            .create_bookmark(&CreateBookmarkInput {
+                book_hash: "bmbook001".into(),
+                cfi: "epubcfi(/6/10!/4/2/1:0)".into(),
+                title: Some("   ".into()),
+                excerpt: Some("あの日、僕たちは銀河鉄道に乗って遠い星空の向こうまで旅を続けたのだった。".into()),
+                chapter_title: Some("第三章".into()),
+                progress: 0.65,
+            })
+            .unwrap();
+        assert!(later.title.is_none());
+        assert_eq!(later.excerpt.as_deref().map(|s| s.chars().count()), Some(30));
+        assert!(later.excerpt.as_deref().unwrap().ends_with('…'));
+        assert_eq!(later.chapter_title.as_deref(), Some("第三章"));
+
+        // Create titled bookmark earlier in the book
+        let earlier = db
+            .create_bookmark(&CreateBookmarkInput {
+                book_hash: "bmbook001".into(),
+                cfi: "epubcfi(/6/4!/4/2/1:12)".into(),
+                title: Some("  冒頭の名場面  ".into()),
+                excerpt: Some("短い抜粋".into()),
+                chapter_title: Some("第一章".into()),
+                progress: 0.12,
+            })
+            .unwrap();
+        assert_eq!(earlier.title.as_deref(), Some("冒頭の名場面"));
+        assert_eq!(earlier.excerpt.as_deref(), Some("短い抜粋"));
+
+        // Listed in reading progress order
+        let list = db.list_bookmarks("bmbook001").unwrap();
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].id, earlier.id);
+        assert_eq!(list[1].id, later.id);
+
+        // Update optional title (set, then clear back to None)
+        let renamed = db
+            .update_bookmark(&UpdateBookmarkInput {
+                id: later.id.clone(),
+                title: Some("大切な会話".into()),
+            })
+            .unwrap();
+        assert_eq!(renamed.title.as_deref(), Some("大切な会話"));
+
+        let cleared = db
+            .update_bookmark(&UpdateBookmarkInput {
+                id: later.id.clone(),
+                title: Some("   ".into()),
+            })
+            .unwrap();
+        assert!(cleared.title.is_none());
+
+        // Soft-deleting and re-importing the same EPUB preserves bookmarks
+        db.delete_book("bmbook001").unwrap();
+        db.upsert_book(&book).unwrap();
+        assert_eq!(db.list_bookmarks("bmbook001").unwrap().len(), 2);
+
+        // Delete bookmark
+        db.delete_bookmark(&earlier.id).unwrap();
+        let remaining = db.list_bookmarks("bmbook001").unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].id, later.id);
+    }
+
+    #[test]
+    fn user_db_strips_object_replacement_characters_on_write_and_v6_migration() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("user.db");
+
+        // Seed a v5 database containing U+FFFC (\u{FFFC}) in existing rows
+        {
+            let db = UserDb::open(&db_path).unwrap();
+            let conn = db.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO books (
+                    book_hash, title, author, file_path, original_dir, last_chapter,
+                    added_at, updated_at
+                 ) VALUES ('b1', '\u{FFFC}変な家', '\u{FEFF}雨穴', 'b1.epub', 'rtl', '\u{FFFC} 第一章 変な家', 1, 1)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO bookmarks (id, book_hash, cfi, title, chapter_title, progress, created_at, updated_at)
+                 VALUES ('bm1', 'b1', 'epubcfi(/6/4!/4/2)', NULL, '\u{FFFC} 第一章 変な家', 0.03, 1, 1)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO notes (id, book_hash, cfi_range, chapter_title, highlight_text, quoted_line, note_body, color, tags_json, created_at, updated_at)
+                 VALUES ('n1', 'b1', 'epubcfi(/6/4!/4/2)', '\u{FFFC} 第一章 変な家', '変な家', '変な家だ。', '', 'sakura', '[]', 1, 1)",
+                [],
+            )
+            .unwrap();
+            conn.execute_batch("PRAGMA user_version = 5;").unwrap();
+        }
+
+        // Re-opening runs v6 migration and cleans pre-existing rows
+        let db = UserDb::open(&db_path).unwrap();
+        let book = db.get_book("b1").unwrap().unwrap();
+        assert_eq!(book.title, "変な家");
+        assert_eq!(book.author, "雨穴");
+        assert_eq!(book.last_chapter.as_deref(), Some("第一章 変な家"));
+
+        let bms = db.list_bookmarks("b1").unwrap();
+        assert_eq!(bms[0].chapter_title.as_deref(), Some("第一章 変な家"));
+
+        let notes = db.list_notes(Some("b1")).unwrap();
+        assert_eq!(notes[0].chapter_title.as_deref(), Some("第一章 変な家"));
+
+        // New writes also strip U+FFFC
+        let created = db
+            .create_bookmark(&CreateBookmarkInput {
+                book_hash: "b1".into(),
+                cfi: "epubcfi(/6/6!/4/2)".into(),
+                title: Some("\u{FFFC} メモ".into()),
+                excerpt: Some("\u{FFFC}  奇妙な間取り図だった。".into()),
+                chapter_title: Some("\u{FFFC} 第二章".into()),
+                progress: 0.2,
+            })
+            .unwrap();
+        assert_eq!(created.title.as_deref(), Some("メモ"));
+        assert_eq!(created.excerpt.as_deref(), Some("奇妙な間取り図だった。"));
+        assert_eq!(created.chapter_title.as_deref(), Some("第二章"));
+    }
+
+    #[test]
+    fn user_db_v7_migration_adds_excerpt_column_to_existing_bookmarks_table() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("legacy_v6.db");
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE books (
+                     book_hash TEXT PRIMARY KEY,
+                     title TEXT NOT NULL,
+                     author TEXT NOT NULL DEFAULT '',
+                     cover_data_url TEXT,
+                     file_path TEXT NOT NULL,
+                     original_dir TEXT NOT NULL DEFAULT 'rtl',
+                     force_ltr INTEGER NOT NULL DEFAULT 0,
+                     writing_mode TEXT,
+                     furigana_mode TEXT NOT NULL DEFAULT 'show',
+                     auto_furigana INTEGER NOT NULL DEFAULT 0,
+                     last_cfi TEXT,
+                     progress REAL NOT NULL DEFAULT 0.0,
+                     last_chapter TEXT,
+                     theme TEXT,
+                     font_family TEXT,
+                     font_size_px INTEGER,
+                     line_height REAL,
+                     flow TEXT,
+                     reading_time_ms INTEGER NOT NULL DEFAULT 0,
+                     added_at INTEGER NOT NULL,
+                     updated_at INTEGER NOT NULL,
+                     deleted_at INTEGER
+                 );
+                 CREATE TABLE bookmarks (
+                     id TEXT PRIMARY KEY,
+                     book_hash TEXT NOT NULL REFERENCES books(book_hash),
+                     cfi TEXT NOT NULL,
+                     title TEXT,
+                     chapter_title TEXT,
+                     progress REAL NOT NULL DEFAULT 0.0,
+                     created_at INTEGER NOT NULL,
+                     updated_at INTEGER NOT NULL
+                 );
+                 INSERT INTO books (book_hash, title, author, file_path, added_at, updated_at)
+                     VALUES ('legacy1', '古い本', '著者', 'legacy1.epub', 1, 1);
+                 INSERT INTO bookmarks (id, book_hash, cfi, title, chapter_title, progress, created_at, updated_at)
+                     VALUES ('bm-old', 'legacy1', 'epubcfi(/6/4!/4/2)', NULL, '第一章', 0.1, 1, 1);
+                 PRAGMA user_version = 6;",
+            )
+            .unwrap();
+        }
+
+        let db = UserDb::open(&db_path).unwrap();
+        let bms = db.list_bookmarks("legacy1").unwrap();
+        assert_eq!(bms.len(), 1);
+        assert!(bms[0].excerpt.is_none());
+
+        let newer = db
+            .create_bookmark(&CreateBookmarkInput {
+                book_hash: "legacy1".into(),
+                cfi: "epubcfi(/6/6!/4/2)".into(),
+                title: None,
+                excerpt: Some("新しい抜粋テキスト".into()),
+                chapter_title: Some("第二章".into()),
+                progress: 0.3,
+            })
+            .unwrap();
+        assert_eq!(newer.excerpt.as_deref(), Some("新しい抜粋テキスト"));
     }
 }

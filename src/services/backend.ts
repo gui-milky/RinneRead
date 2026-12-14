@@ -6,6 +6,8 @@ import type {
   AppPreferencesUpdate,
   Book,
   BookSettingsUpdate,
+  Bookmark,
+  CreateBookmarkInput,
   CreateNoteInput,
   DictLookupResult,
   GlobalVocab,
@@ -15,6 +17,7 @@ import type {
   Note,
   ReadingOverride,
   ReadingProgressUpdate,
+  UpdateBookmarkInput,
   UpdateNoteInput,
   UpsertVocabInput,
 } from '@/types/models'
@@ -166,6 +169,23 @@ export const backend = {
 
   async deleteReadingOverride(bookHash: string, surface: string): Promise<void> {
     await invoke('delete_reading_override', { bookHash, surface })
+  },
+
+  async listBookmarks(bookHash: string): Promise<Bookmark[]> {
+    if (!isTauriRuntime()) return []
+    return invoke<Bookmark[]>('list_bookmarks', { bookHash })
+  },
+
+  async createBookmark(input: CreateBookmarkInput): Promise<Bookmark> {
+    return invoke<Bookmark>('create_bookmark', { input })
+  },
+
+  async updateBookmark(input: UpdateBookmarkInput): Promise<Bookmark> {
+    return invoke<Bookmark>('update_bookmark', { input })
+  },
+
+  async deleteBookmark(id: string): Promise<void> {
+    await invoke('delete_bookmark', { id })
   },
 
   async tokenizeText(bookHash: string | null, text: string): Promise<JpToken[]> {
