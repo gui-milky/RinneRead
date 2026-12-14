@@ -24,7 +24,7 @@ import {
   exportNotesToCsv,
   exportNotesToMarkdown,
 } from '@/engines/exportNotes'
-import type { GlobalVocab, JpToken, Note } from '@/types/models'
+import type { GlobalVocab, JpToken, Note, ReadingOverride } from '@/types/models'
 
 describe('JP Vertical-to-Horizontal LTR Normalizer', () => {
   it('converts vertical Unicode presentation forms 1:1 without changing string length', () => {
@@ -149,6 +149,116 @@ describe('Highlight Layer, Sentence Capture & Auto-Furigana', () => {
     expect(allRubies[1].querySelector('rt')?.textContent).toBe('こしょてん')
     // Known word receives rinneread-known class for smart hide
     expect(allRubies[2].classList.contains('rinneread-known')).toBe(true)
+  })
+
+  it('applies pinned Name Readings independently when Dynamic Auto-Furigana is OFF', () => {
+    const doc = document.implementation.createHTMLDocument('ch')
+    doc.body.innerHTML =
+      '<p><ruby>小鳥遊<rt>たかなし</rt></ruby>は笑った。次の日も小鳥遊はアリスと会った。</p>'
+
+    const overrides: ReadingOverride[] = [
+      { bookHash: 'b1', surface: '小鳥遊', customReading: 'たかなし', updatedAt: 1 },
+      { bookHash: 'b1', surface: 'アリス', customReading: 'ありす', updatedAt: 2 },
+    ]
+
+    // Dynamic Auto-Furigana disabled and no tokens needed
+    applyAutoFurigana(doc, [], false, new Map(), 'show', overrides)
+
+    const rubies = Array.from(doc.body.querySelectorAll('ruby'))
+    expect(rubies.length).toBe(3)
+    // Author <ruby> preserved without auto/override attributes
+    expect(rubies[0].getAttribute('data-rinneread-auto')).toBeNull()
+    expect(rubies[0].getAttribute('data-rinneread-override')).toBeNull()
+    // Bare Kanji name injected
+    expect(rubies[1].getAttribute('data-rinneread-auto')).toBe('1')
+    expect(rubies[1].getAttribute('data-rinneread-override')).toBe('1')
+    expect(rubies[1].firstChild?.textContent).toBe('小鳥遊')
+    expect(rubies[1].querySelector('rt')?.textContent).toBe('たかなし')
+    // Non-kanji katakana override also injected
+    expect(rubies[2].getAttribute('data-rinneread-override')).toBe('1')
+    expect(rubies[2].firstChild?.textContent).toBe('アリス')
+    expect(rubies[2].querySelector('rt')?.textContent).toBe('ありす')
+
+    // Removing overrides unwraps cleanly back to original bare text
+    applyAutoFurigana(doc, [], false, new Map(), 'show', [])
+    expect(doc.body.querySelectorAll('ruby').length).toBe(1)
+    expect(extractChapterTextIndex(doc).plainText).toBe(
+      '小鳥遊は笑った。次の日も小鳥遊はアリスと会った。'
+    )
+  })
+
+  it('uses longest-match for Name Readings, never hides them under Hide Known, and takes precedence over Auto-Furigana', () => {
+    const doc = document.implementation.createHTMLDocument('ch')
+    doc.body.innerHTML = '<p>桜花さんと桜が珈琲を飲んだ。</p>'
+
+    const vocabMap = new Map<string, GlobalVocab>([
+      [
+        '桜',
+        {
+          id: 'v-sakura',
+          lemma: '桜',
+          reading: 'さくら',
+          status: 'known',
+          customNote: '',
+          glossSummary: 'cherry blossom',
+          encounterCount: 5,
+          createdAt: 0,
+          updatedAt: 0,
+        },
+      ],
+      [
+        '珈琲',
+        {
+          id: 'v-coffee',
+          lemma: '珈琲',
+          reading: 'こーひー',
+          status: 'known',
+          customNote: '',
+          glossSummary: 'coffee',
+          encounterCount: 2,
+          createdAt: 0,
+          updatedAt: 0,
+        },
+      ],
+    ])
+
+    const overrides: ReadingOverride[] = [
+      { bookHash: 'b1', surface: '桜', customReading: 'おうか', updatedAt: 1 },
+      { bookHash: 'b1', surface: '桜花', customReading: 'さくらばな', updatedAt: 2 },
+    ]
+
+    // Vibrato tokens intentionally disagree with overrides and split across boundaries
+    const tokens: JpToken[] = [
+      { start: 0, end: 2, surface: '桜花', lemma: '桜花', reading: 'おうか', pos: 'n', hasKanji: true },
+      { start: 5, end: 6, surface: '桜', lemma: '桜', reading: 'さくら', pos: 'n', hasKanji: true },
+      { start: 7, end: 9, surface: '珈琲', lemma: '珈琲', reading: 'こーひー', pos: 'n', hasKanji: true },
+      { start: 10, end: 11, surface: '飲', lemma: '飲む', reading: 'の', pos: 'v', hasKanji: true },
+    ]
+
+    applyAutoFurigana(doc, tokens, true, vocabMap, 'hide_known', overrides)
+
+    const rubies = Array.from(doc.body.querySelectorAll('ruby[data-rinneread-auto="1"]'))
+    expect(rubies.length).toBe(4)
+
+    // Longest-match override wins over shorter override and Vibrato reading
+    expect(rubies[0].firstChild?.textContent).toBe('桜花')
+    expect(rubies[0].querySelector('rt')?.textContent).toBe('さくらばな')
+    expect(rubies[0].classList.contains('rinneread-known')).toBe(false)
+
+    // Known kanji 桜 still stays visible (NOT marked rinneread-known) when pinned as Name Reading
+    expect(rubies[1].firstChild?.textContent).toBe('桜')
+    expect(rubies[1].querySelector('rt')?.textContent).toBe('おうか')
+    expect(rubies[1].getAttribute('data-rinneread-override')).toBe('1')
+    expect(rubies[1].classList.contains('rinneread-known')).toBe(false)
+
+    // Non-overridden Known word 珈琲 still receives rinneread-known under Hide Known
+    expect(rubies[2].firstChild?.textContent).toBe('珈琲')
+    expect(rubies[2].getAttribute('data-rinneread-override')).toBeNull()
+    expect(rubies[2].classList.contains('rinneread-known')).toBe(true)
+
+    // Remaining bare Kanji still receives Dynamic Auto-Furigana
+    expect(rubies[3].firstChild?.textContent).toBe('飲')
+    expect(rubies[3].querySelector('rt')?.textContent).toBe('の')
   })
 })
 

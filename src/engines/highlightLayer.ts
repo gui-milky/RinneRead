@@ -1,4 +1,4 @@
-import type { FuriganaMode, GlobalVocab, JpToken } from '@/types/models'
+import type { FuriganaMode, GlobalVocab, JpToken, ReadingOverride } from '@/types/models'
 
 export interface TextSegment {
   node: Text
@@ -702,16 +702,30 @@ export function applyGlobalVocabHighlights(
   }
 }
 
+interface RubyInjectionItem {
+  localStart: number
+  localEnd: number
+  reading: string
+  isKnown: boolean
+  isOverride: boolean
+}
+
 /**
- * Safely injects dynamic `<ruby data-rinneread-auto="1">` tags onto bare Kanji tokens
- * outside existing `<ruby>` elements. Never overwrites author-provided `<ruby>`.
+ * Safely injects `<ruby data-rinneread-auto="1">` tags onto bare text outside
+ * existing author `<ruby>` elements:
+ * 1. Pinned per-book Name Readings (`readingOverrides`) via direct longest-match
+ *    scan — always active even when Dynamic Auto-Furigana is off, supporting
+ *    non-kanji ateji and never hidden by `Hide Known`.
+ * 2. Dynamic Auto-Furigana (`enabled && tokens.length > 0`) onto remaining bare
+ *    Kanji tokens that do not overlap a pinned Name Reading.
  */
 export function applyAutoFurigana(
   doc: Document,
   tokens: JpToken[],
   enabled: boolean,
   vocabByLemma: Map<string, GlobalVocab>,
-  furiganaMode: FuriganaMode
+  furiganaMode: FuriganaMode,
+  readingOverrides: readonly ReadingOverride[] = []
 ): void {
   // Always unwrap any previous auto-injected ruby first (idempotent)
   const existing = doc.body?.querySelectorAll('ruby[data-rinneread-auto="1"]') ?? []
@@ -722,27 +736,80 @@ export function applyAutoFurigana(
   }
   doc.body?.normalize()
 
-  if (!enabled || !doc.body || tokens.length === 0) return
+  const sortedOverrides = readingOverrides
+    .map((o) => ({
+      surface: o.surface.trim(),
+      customReading: o.customReading.trim(),
+    }))
+    .filter((o) => o.surface.length > 0 && o.customReading.length > 0)
+    .sort((a, b) => b.surface.length - a.surface.length)
+
+  if (!doc.body || (!enabled && sortedOverrides.length === 0)) return
 
   const index = extractChapterTextIndex(doc)
-  // Group kanji-bearing tokens by the single text segment they live inside
-  const perNode = new Map<Text, Array<{ localStart: number; localEnd: number; tok: JpToken }>>()
+  const perNode = new Map<Text, RubyInjectionItem[]>()
 
-  for (const tok of tokens) {
-    if (!tok.hasKanji || !tok.reading || tok.reading === tok.surface) continue
-    // Find segment containing this token
+  // Pass 1: Direct longest-match scan for pinned per-book Name Readings
+  if (sortedOverrides.length > 0) {
     for (const seg of index.segments) {
-      if (tok.start >= seg.start && tok.end <= seg.end) {
-        // Never inject inside an existing author <ruby>
-        if (seg.node.parentElement?.closest('ruby')) break
-        const list = perNode.get(seg.node) ?? []
-        list.push({
-          localStart: tok.start - seg.start,
-          localEnd: tok.end - seg.start,
-          tok,
-        })
-        perNode.set(seg.node, list)
-        break
+      if (seg.node.parentElement?.closest('ruby')) continue
+      const raw = seg.node.nodeValue ?? ''
+      if (!raw) continue
+
+      let pos = 0
+      while (pos < raw.length) {
+        let matched: { surface: string; customReading: string } | null = null
+        for (const ov of sortedOverrides) {
+          if (raw.startsWith(ov.surface, pos)) {
+            matched = ov
+            break
+          }
+        }
+        if (matched) {
+          const list = perNode.get(seg.node) ?? []
+          list.push({
+            localStart: pos,
+            localEnd: pos + matched.surface.length,
+            reading: matched.customReading,
+            isKnown: false,
+            isOverride: true,
+          })
+          perNode.set(seg.node, list)
+          pos += matched.surface.length
+        } else {
+          pos += 1
+        }
+      }
+    }
+  }
+
+  // Pass 2: Dynamic Auto-Furigana for bare Kanji tokens (yields to Name Readings)
+  if (enabled && tokens.length > 0) {
+    for (const tok of tokens) {
+      if (!tok.hasKanji || !tok.reading || tok.reading === tok.surface) continue
+      for (const seg of index.segments) {
+        if (tok.start >= seg.start && tok.end <= seg.end) {
+          // Never inject inside an existing author <ruby>
+          if (seg.node.parentElement?.closest('ruby')) break
+          const localStart = tok.start - seg.start
+          const localEnd = tok.end - seg.start
+          const list = perNode.get(seg.node) ?? []
+          const overlapsOverride = list.some(
+            (item) => item.isOverride && localStart < item.localEnd && localEnd > item.localStart
+          )
+          if (overlapsOverride) break
+
+          const vocab = vocabByLemma.get(tok.lemma)
+          list.push({
+            localStart,
+            localEnd,
+            reading: tok.reading,
+            isKnown: furiganaMode === 'hide_known' && vocab?.status === 'known',
+            isOverride: false,
+          })
+          perNode.set(seg.node, list)
+          break
+        }
       }
     }
   }
@@ -760,13 +827,15 @@ export function applyAutoFurigana(
       }
       const ruby = doc.createElement('ruby')
       ruby.setAttribute('data-rinneread-auto', '1')
-      const vocab = vocabByLemma.get(item.tok.lemma)
-      if (furiganaMode === 'hide_known' && vocab?.status === 'known') {
+      if (item.isOverride) {
+        ruby.setAttribute('data-rinneread-override', '1')
+      }
+      if (item.isKnown) {
         ruby.classList.add('rinneread-known')
       }
       ruby.appendChild(doc.createTextNode(raw.slice(item.localStart, item.localEnd)))
       const rt = doc.createElement('rt')
-      rt.textContent = item.tok.reading
+      rt.textContent = item.reading
       ruby.appendChild(rt)
       frag.appendChild(ruby)
       cursor = item.localEnd

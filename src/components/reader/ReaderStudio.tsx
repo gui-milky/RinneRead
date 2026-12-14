@@ -278,6 +278,8 @@ export function ReaderStudio() {
   activeBookRef.current = activeBook
   const bookNotesRef = useRef(bookNotes)
   bookNotesRef.current = bookNotes
+  const readingOverridesRef = useRef(readingOverrides)
+  readingOverridesRef.current = readingOverrides
   const currentChapterRef = useRef(currentChapterLabel)
   currentChapterRef.current = currentChapterLabel
   const appearanceRef = useRef(appearance)
@@ -523,7 +525,14 @@ export function ReaderStudio() {
     const book = activeBookRef.current
     if (!book) return
     for (const ch of loadedChaptersRef.current.values()) {
-      applyAutoFurigana(ch.doc, ch.tokens, book.autoFurigana, vocabByLemma, book.furiganaMode)
+      applyAutoFurigana(
+        ch.doc,
+        ch.tokens,
+        book.autoFurigana,
+        vocabByLemma,
+        book.furiganaMode,
+        readingOverridesRef.current
+      )
       const freshIndex = extractChapterTextIndex(ch.doc)
       ch.plainText = freshIndex.plainText
       ch.segments = freshIndex.segments
@@ -553,11 +562,35 @@ export function ReaderStudio() {
     vocabByLemma,
   ])
 
-  // Re-tokenize active chapters when reading overrides change
+  // Apply pinned Name Readings immediately and re-tokenize active chapters when overrides change
   useEffect(() => {
     const book = activeBookRef.current
     if (!book) return
     let cancelled = false
+
+    // Immediate DOM pass so Name Readings appear/disappear with zero IPC delay
+    for (const ch of loadedChaptersRef.current.values()) {
+      applyAutoFurigana(
+        ch.doc,
+        ch.tokens,
+        book.autoFurigana,
+        vocabMapRef.current,
+        book.furiganaMode,
+        readingOverrides
+      )
+      const fresh = extractChapterTextIndex(ch.doc)
+      ch.plainText = fresh.plainText
+      ch.segments = fresh.segments
+      ch.markedSpans = resolveMarkedVocabSpans(ch.plainText, ch.tokens, vocabMapRef.current)
+      applyGlobalVocabHighlights(
+        ch.doc,
+        ch.segments,
+        ch.markedSpans,
+        vocabMapRef.current,
+        book.furiganaMode
+      )
+    }
+
     ;(async () => {
       for (const ch of loadedChaptersRef.current.values()) {
         const idx = extractChapterTextIndex(ch.doc)
@@ -565,7 +598,14 @@ export function ReaderStudio() {
         const tokens = await backend.tokenizeText(book.bookHash, idx.plainText)
         if (cancelled) return
         ch.tokens = tokens
-        applyAutoFurigana(ch.doc, tokens, book.autoFurigana, vocabMapRef.current, book.furiganaMode)
+        applyAutoFurigana(
+          ch.doc,
+          tokens,
+          book.autoFurigana,
+          vocabMapRef.current,
+          book.furiganaMode,
+          readingOverrides
+        )
         const fresh = extractChapterTextIndex(ch.doc)
         ch.plainText = fresh.plainText
         ch.segments = fresh.segments
@@ -627,6 +667,16 @@ export function ReaderStudio() {
 
       normalizeChapterDocument(doc, Boolean(appearanceRef.current?.forceLtr))
 
+      // Apply pinned Name Readings immediately on chapter load (independent of Auto-Furigana)
+      applyAutoFurigana(
+        doc,
+        [],
+        false,
+        vocabMapRef.current,
+        book.furiganaMode,
+        readingOverridesRef.current
+      )
+
       // Tokenize chapter in Rust for Global Vocab highlights, Auto-Furigana, and Shift+Hover lookup
       const textIdx = extractChapterTextIndex(doc)
       const initialSpans = resolveMarkedVocabSpans(textIdx.plainText, [], vocabMapRef.current)
@@ -652,8 +702,16 @@ export function ReaderStudio() {
           .tokenizeText(book.bookHash, textIdx.plainText)
           .then((tokens) => {
             if (disposed) return
+            const latestBook = activeBookRef.current ?? book
             chapterMeta.tokens = tokens
-            applyAutoFurigana(doc, tokens, book.autoFurigana, vocabMapRef.current, book.furiganaMode)
+            applyAutoFurigana(
+              doc,
+              tokens,
+              latestBook.autoFurigana,
+              vocabMapRef.current,
+              latestBook.furiganaMode,
+              readingOverridesRef.current
+            )
             const fresh = extractChapterTextIndex(doc)
             chapterMeta.plainText = fresh.plainText
             chapterMeta.segments = fresh.segments
@@ -667,7 +725,7 @@ export function ReaderStudio() {
               chapterMeta.segments,
               chapterMeta.markedSpans,
               vocabMapRef.current,
-              book.furiganaMode
+              latestBook.furiganaMode
             )
           })
           .catch(() => {})
@@ -2073,6 +2131,11 @@ export function ReaderStudio() {
                     <p className="text-[11px] leading-relaxed" style={{ color: 'var(--ink-secondary)' }}>
                       Pin custom furigana readings for character names or ateji in this book (for example: 小鳥遊 → たかなし).
                     </p>
+                    {appearance?.furiganaMode === 'hide' && (
+                      <p className="text-[11px] leading-relaxed" style={{ color: 'var(--ink-tertiary)' }}>
+                        Furigana is currently set to Hide All in Typography.
+                      </p>
+                    )}
                     <form
                       onSubmit={async (e) => {
                         e.preventDefault()
