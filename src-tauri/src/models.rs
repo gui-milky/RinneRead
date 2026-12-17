@@ -8,6 +8,10 @@ pub struct AppPreferences {
     pub font_family: String,
     pub font_size_px: i32,
     pub line_height: f64,
+    pub paragraph_spacing_em: f64,
+    pub margin_top_px: i32,
+    pub margin_bottom_px: i32,
+    pub margin_horizontal_px: i32,
     pub flow: String,
     pub hover_lookup_enabled: bool,
     pub updated_at: i64,
@@ -21,6 +25,10 @@ pub struct AppPreferencesUpdate {
     pub font_family: Option<String>,
     pub font_size_px: Option<i32>,
     pub line_height: Option<f64>,
+    pub paragraph_spacing_em: Option<f64>,
+    pub margin_top_px: Option<i32>,
+    pub margin_bottom_px: Option<i32>,
+    pub margin_horizontal_px: Option<i32>,
     pub flow: Option<String>,
     pub hover_lookup_enabled: Option<bool>,
 }
@@ -45,6 +53,10 @@ pub struct Book {
     pub font_family: Option<String>,
     pub font_size_px: Option<i32>,
     pub line_height: Option<f64>,
+    pub paragraph_spacing_em: Option<f64>,
+    pub margin_top_px: Option<i32>,
+    pub margin_bottom_px: Option<i32>,
+    pub margin_horizontal_px: Option<i32>,
     pub flow: Option<String>,
     pub reading_time_ms: i64,
     pub added_at: i64,
@@ -63,6 +75,10 @@ pub struct BookSettingsUpdate {
     pub font_family: Option<String>,
     pub font_size_px: Option<i32>,
     pub line_height: Option<f64>,
+    pub paragraph_spacing_em: Option<f64>,
+    pub margin_top_px: Option<i32>,
+    pub margin_bottom_px: Option<i32>,
+    pub margin_horizontal_px: Option<i32>,
     pub flow: Option<String>,
     pub reset_appearance: Option<bool>,
 }
@@ -132,6 +148,8 @@ pub struct GlobalVocab {
     pub status: String,
     pub custom_note: String,
     pub gloss_summary: String,
+    #[serde(default)]
+    pub surface_forms: Vec<String>,
     pub encounter_count: i64,
     pub created_at: i64,
     pub updated_at: i64,
@@ -145,6 +163,8 @@ pub struct UpsertVocabInput {
     pub status: String,
     pub custom_note: String,
     pub gloss_summary: String,
+    #[serde(default)]
+    pub surface_forms: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -240,6 +260,7 @@ pub struct DictEntry {
     pub definitions: Vec<String>,
     pub tags: Vec<String>,
     pub matched_surface: String,
+    pub matched_term: String,
     pub deinflection_reasons: Vec<String>,
 }
 

@@ -26,6 +26,10 @@ function makeBook(overrides: Partial<Book> = {}): Book {
     fontFamily: null,
     fontSizePx: null,
     lineHeight: null,
+    paragraphSpacingEm: null,
+    marginTopPx: null,
+    marginBottomPx: null,
+    marginHorizontalPx: null,
     flow: null,
     readingTimeMs: 0,
     addedAt: 0,
@@ -42,6 +46,10 @@ describe('bookAppearance resolution', () => {
       theme: 'dark',
       fontSizePx: 24,
       lineHeight: 2.3,
+      paragraphSpacingEm: 1.2,
+      marginTopPx: 20,
+      marginBottomPx: 64,
+      marginHorizontalPx: 88,
       flow: 'scrolled',
     })
 
@@ -56,6 +64,10 @@ describe('bookAppearance resolution', () => {
       fontFamily: DEFAULT_APP_PREFERENCES.fontFamily,
       fontSizePx: 24,
       lineHeight: 2.3,
+      paragraphSpacingEm: 1.2,
+      marginTopPx: 20,
+      marginBottomPx: 64,
+      marginHorizontalPx: 88,
       flow: 'scrolled',
     })
   })
@@ -88,14 +100,24 @@ describe('bookAppearance resolution', () => {
       fontFamily: '"Noto Serif JP", serif',
       fontSizePx: 26,
       lineHeight: 2.5,
+      paragraphSpacingEm: 1.4,
+      marginTopPx: 16,
+      marginBottomPx: 80,
+      marginHorizontalPx: 120,
       flow: 'paginated',
     })
 
     expect(hasBookAppearanceOverrides(book)).toBe(true)
+    expect(hasBookAppearanceOverrides(makeBook({ marginHorizontalPx: 64 }))).toBe(true)
+    expect(hasBookAppearanceOverrides(makeBook({ paragraphSpacingEm: 0.4 }))).toBe(true)
     const resolved = resolveBookAppearance(book, {
       ...DEFAULT_APP_PREFERENCES,
       theme: 'dark',
       fontSizePx: 18,
+      paragraphSpacingEm: 0.85,
+      marginTopPx: 44,
+      marginBottomPx: 44,
+      marginHorizontalPx: 44,
       flow: 'scrolled',
     })
 
@@ -103,6 +125,10 @@ describe('bookAppearance resolution', () => {
     expect(resolved.fontFamily).toBe('"Noto Serif JP", serif')
     expect(resolved.fontSizePx).toBe(26)
     expect(resolved.lineHeight).toBe(2.5)
+    expect(resolved.paragraphSpacingEm).toBe(1.4)
+    expect(resolved.marginTopPx).toBe(16)
+    expect(resolved.marginBottomPx).toBe(80)
+    expect(resolved.marginHorizontalPx).toBe(120)
     expect(resolved.flow).toBe('paginated')
   })
 })

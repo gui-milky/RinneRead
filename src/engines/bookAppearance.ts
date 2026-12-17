@@ -1,3 +1,4 @@
+import { BOOK_APPEARANCE_OVERRIDE_KEYS } from '@/theme/appearance'
 import type {
   AppPreferences,
   Book,
@@ -18,6 +19,10 @@ export interface EffectiveBookAppearance {
   fontFamily: string
   fontSizePx: number
   lineHeight: number
+  paragraphSpacingEm: number
+  marginTopPx: number
+  marginBottomPx: number
+  marginHorizontalPx: number
   flow: ReaderFlow
 }
 
@@ -36,7 +41,18 @@ export function resolveWritingMode(
 
 export function resolveBookAppearance(
   book: Book,
-  defaults: Pick<AppPreferences, 'theme' | 'fontFamily' | 'fontSizePx' | 'lineHeight' | 'flow'>
+  defaults: Pick<
+    AppPreferences,
+    | 'theme'
+    | 'fontFamily'
+    | 'fontSizePx'
+    | 'lineHeight'
+    | 'paragraphSpacingEm'
+    | 'marginTopPx'
+    | 'marginBottomPx'
+    | 'marginHorizontalPx'
+    | 'flow'
+  >
 ): EffectiveBookAppearance {
   const writingMode = resolveWritingMode(book)
   const forceLtr =
@@ -53,16 +69,14 @@ export function resolveBookAppearance(
     fontFamily: book.fontFamily ?? defaults.fontFamily,
     fontSizePx: book.fontSizePx ?? defaults.fontSizePx,
     lineHeight: book.lineHeight ?? defaults.lineHeight,
+    paragraphSpacingEm: book.paragraphSpacingEm ?? defaults.paragraphSpacingEm,
+    marginTopPx: book.marginTopPx ?? defaults.marginTopPx,
+    marginBottomPx: book.marginBottomPx ?? defaults.marginBottomPx,
+    marginHorizontalPx: book.marginHorizontalPx ?? defaults.marginHorizontalPx,
     flow: book.flow ?? defaults.flow,
   }
 }
 
 export function hasBookAppearanceOverrides(book: Book): boolean {
-  return (
-    book.theme != null ||
-    book.fontFamily != null ||
-    book.fontSizePx != null ||
-    book.lineHeight != null ||
-    book.flow != null
-  )
+  return BOOK_APPEARANCE_OVERRIDE_KEYS.some((key) => book[key] != null)
 }

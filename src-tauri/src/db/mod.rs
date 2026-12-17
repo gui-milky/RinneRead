@@ -20,11 +20,55 @@ use crate::models::{
     CreateNoteInput, DictEntry, DictLookupResult, GlobalVocab, ManagedDictionaryStatus, Note,
     ReadingOverride, ReadingProgressUpdate, UpdateBookmarkInput, UpdateNoteInput, UpsertVocabInput,
 };
-use crate::nlp::deinflector::{deinflect, katakana_to_hiragana};
+use crate::nlp::deinflector::{deinflect, katakana_to_hiragana, rules_match_term_rules};
 
 // Must match READING_FONTS[0].value / DEFAULT_APP_PREFERENCES.fontFamily in src/theme/appearance.ts
 const DEFAULT_FONT_FAMILY: &str =
     "\"Shippori Mincho\", \"Noto Serif JP\", \"Yu Mincho\", \"BIZ UDPMincho\", serif";
+const DEFAULT_MARGIN_PX: i32 = 44;
+const MAX_VERTICAL_MARGIN_PX: i32 = 120;
+const MAX_HORIZONTAL_MARGIN_PX: i32 = 240;
+const DEFAULT_PARAGRAPH_SPACING_EM: f64 = 0.85;
+const MAX_PARAGRAPH_SPACING_EM: f64 = 2.0;
+
+fn clamp_margin(value: Option<i32>, max_px: i32) -> Option<i32> {
+    value.map(|v| v.clamp(0, max_px))
+}
+
+fn clamp_paragraph_spacing(value: Option<f64>) -> Option<f64> {
+    value.and_then(|v| {
+        if v.is_finite() {
+            Some(v.clamp(0.0, MAX_PARAGRAPH_SPACING_EM))
+        } else {
+            None
+        }
+    })
+}
+
+fn ensure_columns(conn: &Connection, table: &str, columns: &[(&str, &str)]) -> Result<(), String> {
+    let mut existing = HashSet::new();
+    {
+        let mut stmt = conn
+            .prepare(&format!("PRAGMA table_info({table})"))
+            .map_err(|e| format!("Failed inspecting {table} columns: {e}"))?;
+        let cols = stmt
+            .query_map([], |r| r.get::<_, String>(1))
+            .map_err(|e| e.to_string())?;
+        for col in cols.flatten() {
+            existing.insert(col);
+        }
+    }
+    for (col_name, col_def) in columns {
+        if !existing.contains(*col_name) {
+            conn.execute(
+                &format!("ALTER TABLE {table} ADD COLUMN {col_name} {col_def}"),
+                [],
+            )
+            .map_err(|e| format!("Failed adding {table}.{col_name}: {e}"))?;
+        }
+    }
+    Ok(())
+}
 
 pub struct UserDb {
     conn: Mutex<Connection>,
@@ -55,6 +99,10 @@ impl UserDb {
                  font_family TEXT,
                  font_size_px INTEGER,
                  line_height REAL,
+                 paragraph_spacing_em REAL,
+                 margin_top_px INTEGER,
+                 margin_bottom_px INTEGER,
+                 margin_horizontal_px INTEGER,
                  flow TEXT,
                  reading_time_ms INTEGER NOT NULL DEFAULT 0,
                  added_at INTEGER NOT NULL,
@@ -69,6 +117,10 @@ impl UserDb {
                  font_family TEXT NOT NULL,
                  font_size_px INTEGER NOT NULL DEFAULT 20,
                  line_height REAL NOT NULL DEFAULT 2.0,
+                 paragraph_spacing_em REAL NOT NULL DEFAULT 0.85,
+                 margin_top_px INTEGER NOT NULL DEFAULT 44,
+                 margin_bottom_px INTEGER NOT NULL DEFAULT 44,
+                 margin_horizontal_px INTEGER NOT NULL DEFAULT 44,
                  flow TEXT NOT NULL DEFAULT 'paginated',
                  hover_lookup_enabled INTEGER NOT NULL DEFAULT 1,
                  updated_at INTEGER NOT NULL
@@ -98,6 +150,7 @@ impl UserDb {
                  status TEXT NOT NULL DEFAULT 'learning',
                  custom_note TEXT NOT NULL DEFAULT '',
                  gloss_summary TEXT NOT NULL DEFAULT '',
+                 surface_forms_json TEXT NOT NULL DEFAULT '[]',
                  encounter_count INTEGER NOT NULL DEFAULT 1,
                  created_at INTEGER NOT NULL,
                  updated_at INTEGER NOT NULL,
@@ -272,6 +325,62 @@ impl UserDb {
                 .map_err(|e| format!("Failed to run user.db v7 migration: {e}"))?;
         }
 
+        if user_version < 8 {
+            let has_surface_forms = {
+                let mut stmt = conn
+                    .prepare("PRAGMA table_info(global_vocab)")
+                    .map_err(|e| format!("Failed inspecting global_vocab columns for v8: {e}"))?;
+                let cols = stmt
+                    .query_map([], |r| r.get::<_, String>(1))
+                    .map_err(|e| e.to_string())?;
+                let found = cols.flatten().any(|col| col == "surface_forms_json");
+                found
+            };
+            if !has_surface_forms {
+                conn.execute(
+                    "ALTER TABLE global_vocab ADD COLUMN surface_forms_json TEXT NOT NULL DEFAULT '[]'",
+                    [],
+                )
+                .map_err(|e| format!("Failed adding global_vocab.surface_forms_json: {e}"))?;
+            }
+            conn.execute_batch("PRAGMA user_version = 8;")
+                .map_err(|e| format!("Failed to run user.db v8 migration: {e}"))?;
+        }
+
+        if user_version < 9 {
+            ensure_columns(
+                &conn,
+                "books",
+                &[
+                    ("margin_top_px", "INTEGER"),
+                    ("margin_bottom_px", "INTEGER"),
+                    ("margin_horizontal_px", "INTEGER"),
+                ],
+            )?;
+            ensure_columns(
+                &conn,
+                "app_preferences",
+                &[
+                    ("margin_top_px", "INTEGER NOT NULL DEFAULT 44"),
+                    ("margin_bottom_px", "INTEGER NOT NULL DEFAULT 44"),
+                    ("margin_horizontal_px", "INTEGER NOT NULL DEFAULT 44"),
+                ],
+            )?;
+            conn.execute_batch("PRAGMA user_version = 9;")
+                .map_err(|e| format!("Failed to run user.db v9 migration: {e}"))?;
+        }
+
+        if user_version < 10 {
+            ensure_columns(&conn, "books", &[("paragraph_spacing_em", "REAL")])?;
+            ensure_columns(
+                &conn,
+                "app_preferences",
+                &[("paragraph_spacing_em", "REAL NOT NULL DEFAULT 0.85")],
+            )?;
+            conn.execute_batch("PRAGMA user_version = 10;")
+                .map_err(|e| format!("Failed to run user.db v10 migration: {e}"))?;
+        }
+
         Ok(Self {
             conn: Mutex::new(conn),
         })
@@ -285,8 +394,9 @@ impl UserDb {
                 book_hash, title, author, cover_data_url, file_path, original_dir,
                 force_ltr, furigana_mode, auto_furigana, last_cfi, progress, last_chapter,
                 theme, font_family, font_size_px, line_height, flow, reading_time_ms,
-                added_at, updated_at, writing_mode, deleted_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, NULL)
+                added_at, updated_at, writing_mode,
+                margin_top_px, margin_bottom_px, margin_horizontal_px, paragraph_spacing_em, deleted_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, NULL)
              ON CONFLICT(book_hash) DO UPDATE SET
                 title = excluded.title,
                 author = excluded.author,
@@ -316,6 +426,10 @@ impl UserDb {
                 if book.added_at > 0 { book.added_at } else { now },
                 now,
                 book.writing_mode,
+                clamp_margin(book.margin_top_px, MAX_VERTICAL_MARGIN_PX),
+                clamp_margin(book.margin_bottom_px, MAX_VERTICAL_MARGIN_PX),
+                clamp_margin(book.margin_horizontal_px, MAX_HORIZONTAL_MARGIN_PX),
+                clamp_paragraph_spacing(book.paragraph_spacing_em),
             ],
         )
         .map_err(|e| format!("upsert_book error: {e}"))?;
@@ -332,7 +446,8 @@ impl UserDb {
                 "SELECT book_hash, title, author, cover_data_url, file_path, original_dir,
                         force_ltr, furigana_mode, auto_furigana, last_cfi, progress, last_chapter,
                         theme, font_family, font_size_px, line_height, flow, reading_time_ms,
-                        added_at, updated_at, writing_mode
+                        added_at, updated_at, writing_mode,
+                        margin_top_px, margin_bottom_px, margin_horizontal_px, paragraph_spacing_em
                  FROM books
                  WHERE deleted_at IS NULL
                  ORDER BY updated_at DESC",
@@ -352,7 +467,8 @@ impl UserDb {
             "SELECT book_hash, title, author, cover_data_url, file_path, original_dir,
                     force_ltr, furigana_mode, auto_furigana, last_cfi, progress, last_chapter,
                     theme, font_family, font_size_px, line_height, flow, reading_time_ms,
-                    added_at, updated_at, writing_mode
+                    added_at, updated_at, writing_mode,
+                    margin_top_px, margin_bottom_px, margin_horizontal_px, paragraph_spacing_em
              FROM books
              WHERE book_hash = ?1 AND deleted_at IS NULL",
             params![book_hash],
@@ -376,6 +492,10 @@ impl UserDb {
                     font_family = NULL,
                     font_size_px = NULL,
                     line_height = NULL,
+                    paragraph_spacing_em = NULL,
+                    margin_top_px = NULL,
+                    margin_bottom_px = NULL,
+                    margin_horizontal_px = NULL,
                     flow = NULL,
                     updated_at = ?6
                  WHERE book_hash = ?1 AND deleted_at IS NULL",
@@ -401,7 +521,11 @@ impl UserDb {
                     font_size_px = COALESCE(?8, font_size_px),
                     line_height = COALESCE(?9, line_height),
                     flow = COALESCE(?10, flow),
-                    updated_at = ?11
+                    margin_top_px = COALESCE(?11, margin_top_px),
+                    margin_bottom_px = COALESCE(?12, margin_bottom_px),
+                    margin_horizontal_px = COALESCE(?13, margin_horizontal_px),
+                    paragraph_spacing_em = COALESCE(?14, paragraph_spacing_em),
+                    updated_at = ?15
                  WHERE book_hash = ?1 AND deleted_at IS NULL",
                 params![
                     input.book_hash,
@@ -414,6 +538,10 @@ impl UserDb {
                     input.font_size_px,
                     input.line_height,
                     input.flow,
+                    clamp_margin(input.margin_top_px, MAX_VERTICAL_MARGIN_PX),
+                    clamp_margin(input.margin_bottom_px, MAX_VERTICAL_MARGIN_PX),
+                    clamp_margin(input.margin_horizontal_px, MAX_HORIZONTAL_MARGIN_PX),
+                    clamp_paragraph_spacing(input.paragraph_spacing_em),
                     now,
                 ],
             )
@@ -456,7 +584,9 @@ impl UserDb {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         let existing = conn
             .query_row(
-                "SELECT theme, font_family, font_size_px, line_height, flow, hover_lookup_enabled, updated_at, accent_color
+                "SELECT theme, font_family, font_size_px, line_height, flow, hover_lookup_enabled,
+                        updated_at, accent_color, margin_top_px, margin_bottom_px,
+                        margin_horizontal_px, paragraph_spacing_em
                  FROM app_preferences WHERE id = 1",
                 [],
                 row_to_app_preferences,
@@ -470,14 +600,24 @@ impl UserDb {
 
         let now = Utc::now().timestamp_millis();
         conn.execute(
-            "INSERT INTO app_preferences (id, theme, accent_color, font_family, font_size_px, line_height, flow, hover_lookup_enabled, updated_at)
-             VALUES (1, 'sepia', 'sakura', ?1, 20, 2.0, 'paginated', 1, ?2)",
-            params![DEFAULT_FONT_FAMILY, now],
+            "INSERT INTO app_preferences (
+                id, theme, accent_color, font_family, font_size_px, line_height,
+                paragraph_spacing_em, margin_top_px, margin_bottom_px, margin_horizontal_px,
+                flow, hover_lookup_enabled, updated_at
+             ) VALUES (1, 'sepia', 'sakura', ?1, 20, 2.0, ?2, ?3, ?3, ?3, 'paginated', 1, ?4)",
+            params![
+                DEFAULT_FONT_FAMILY,
+                DEFAULT_PARAGRAPH_SPACING_EM,
+                DEFAULT_MARGIN_PX,
+                now
+            ],
         )
         .map_err(|e| e.to_string())?;
 
         conn.query_row(
-            "SELECT theme, font_family, font_size_px, line_height, flow, hover_lookup_enabled, updated_at, accent_color
+            "SELECT theme, font_family, font_size_px, line_height, flow, hover_lookup_enabled,
+                    updated_at, accent_color, margin_top_px, margin_bottom_px,
+                    margin_horizontal_px, paragraph_spacing_em
              FROM app_preferences WHERE id = 1",
             [],
             row_to_app_preferences,
@@ -498,7 +638,11 @@ impl UserDb {
                 flow = COALESCE(?5, flow),
                 hover_lookup_enabled = COALESCE(?6, hover_lookup_enabled),
                 accent_color = COALESCE(?7, accent_color),
-                updated_at = ?8
+                margin_top_px = COALESCE(?8, margin_top_px),
+                margin_bottom_px = COALESCE(?9, margin_bottom_px),
+                margin_horizontal_px = COALESCE(?10, margin_horizontal_px),
+                paragraph_spacing_em = COALESCE(?11, paragraph_spacing_em),
+                updated_at = ?12
              WHERE id = 1",
             params![
                 input.theme,
@@ -508,13 +652,19 @@ impl UserDb {
                 input.flow,
                 input.hover_lookup_enabled.map(|v| v as i32),
                 input.accent_color,
+                clamp_margin(input.margin_top_px, MAX_VERTICAL_MARGIN_PX),
+                clamp_margin(input.margin_bottom_px, MAX_VERTICAL_MARGIN_PX),
+                clamp_margin(input.margin_horizontal_px, MAX_HORIZONTAL_MARGIN_PX),
+                clamp_paragraph_spacing(input.paragraph_spacing_em),
                 now,
             ],
         )
         .map_err(|e| e.to_string())?;
 
         conn.query_row(
-            "SELECT theme, font_family, font_size_px, line_height, flow, hover_lookup_enabled, updated_at, accent_color
+            "SELECT theme, font_family, font_size_px, line_height, flow, hover_lookup_enabled,
+                    updated_at, accent_color, margin_top_px, margin_bottom_px,
+                    margin_horizontal_px, paragraph_spacing_em
              FROM app_preferences WHERE id = 1",
             [],
             row_to_app_preferences,
@@ -679,37 +829,57 @@ impl UserDb {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         let now = Utc::now().timestamp_millis();
         let id = Uuid::new_v4().to_string();
-        let reading_hira = katakana_to_hiragana(&input.reading);
+        let lemma = input.lemma.trim();
+        let reading_hira = katakana_to_hiragana(input.reading.trim());
+
+        let existing_forms: Vec<String> = conn
+            .query_row(
+                "SELECT surface_forms_json FROM global_vocab
+                 WHERE lemma = ?1 AND reading = ?2 AND deleted_at IS NULL",
+                params![lemma, reading_hira],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?
+            .and_then(|json| serde_json::from_str::<Vec<String>>(&json).ok())
+            .unwrap_or_default();
+
+        let merged_forms = merge_surface_forms(lemma, &existing_forms, &input.surface_forms);
+        let surface_forms_json =
+            serde_json::to_string(&merged_forms).unwrap_or_else(|_| "[]".to_string());
+
         conn.execute(
             "INSERT INTO global_vocab (
-                id, lemma, reading, status, custom_note, gloss_summary,
+                id, lemma, reading, status, custom_note, gloss_summary, surface_forms_json,
                 encounter_count, created_at, updated_at, deleted_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, ?7, ?7, NULL)
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1, ?8, ?8, NULL)
              ON CONFLICT(lemma, reading) DO UPDATE SET
                 status = excluded.status,
                 custom_note = excluded.custom_note,
                 gloss_summary = CASE WHEN excluded.gloss_summary != '' THEN excluded.gloss_summary ELSE global_vocab.gloss_summary END,
+                surface_forms_json = excluded.surface_forms_json,
                 encounter_count = global_vocab.encounter_count + 1,
                 updated_at = excluded.updated_at,
                 deleted_at = NULL",
             params![
                 id,
-                input.lemma,
+                lemma,
                 reading_hira,
                 input.status,
                 input.custom_note,
                 input.gloss_summary,
+                surface_forms_json,
                 now,
             ],
         )
         .map_err(|e| format!("upsert_vocab error: {e}"))?;
 
         conn.query_row(
-            "SELECT id, lemma, reading, status, custom_note, gloss_summary,
+            "SELECT id, lemma, reading, status, custom_note, gloss_summary, surface_forms_json,
                     encounter_count, created_at, updated_at
              FROM global_vocab
              WHERE lemma = ?1 AND reading = ?2 AND deleted_at IS NULL",
-            params![input.lemma, reading_hira],
+            params![lemma, reading_hira],
             row_to_vocab,
         )
         .map_err(|e| e.to_string())
@@ -719,7 +889,7 @@ impl UserDb {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         let mut stmt = conn
             .prepare(
-                "SELECT id, lemma, reading, status, custom_note, gloss_summary,
+                "SELECT id, lemma, reading, status, custom_note, gloss_summary, surface_forms_json,
                         encounter_count, created_at, updated_at
                  FROM global_vocab
                  WHERE deleted_at IS NULL
@@ -734,19 +904,61 @@ impl UserDb {
     }
 
     pub fn find_vocab_by_lemma(&self, lemma: &str) -> Result<Option<GlobalVocab>, String> {
+        self.find_vocab_for_terms(&[lemma.to_string()])
+    }
+
+    pub fn find_vocab_for_terms(&self, terms: &[String]) -> Result<Option<GlobalVocab>, String> {
+        let cleaned: Vec<String> = terms
+            .iter()
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty())
+            .collect();
+        if cleaned.is_empty() {
+            return Ok(None);
+        }
+
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
-        conn.query_row(
-            "SELECT id, lemma, reading, status, custom_note, gloss_summary,
-                    encounter_count, created_at, updated_at
-             FROM global_vocab
-             WHERE (lemma = ?1 OR reading = ?1) AND deleted_at IS NULL
-             ORDER BY updated_at DESC
-             LIMIT 1",
-            params![lemma],
-            row_to_vocab,
-        )
-        .optional()
-        .map_err(|e| e.to_string())
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, lemma, reading, status, custom_note, gloss_summary, surface_forms_json,
+                        encounter_count, created_at, updated_at
+                 FROM global_vocab
+                 WHERE deleted_at IS NULL
+                 ORDER BY updated_at DESC",
+            )
+            .map_err(|e| e.to_string())?;
+        let all_vocab: Vec<GlobalVocab> = stmt
+            .query_map([], row_to_vocab)
+            .map_err(|e| e.to_string())?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?;
+
+        // Priority 1: exact lemma match (respecting caller's term priority order)
+        for term in &cleaned {
+            if let Some(found) = all_vocab.iter().find(|v| v.lemma == *term) {
+                return Ok(Some(found.clone()));
+            }
+        }
+        // Priority 2: explicit saved surface_forms match (exact or katakana->hiragana normalized)
+        for term in &cleaned {
+            let term_hira = katakana_to_hiragana(term);
+            if let Some(found) = all_vocab.iter().find(|v| {
+                v.surface_forms
+                    .iter()
+                    .any(|f| f == term || katakana_to_hiragana(f) == term_hira)
+            }) {
+                return Ok(Some(found.clone()));
+            }
+        }
+        // Priority 3: reading match
+        for term in &cleaned {
+            let term_hira = katakana_to_hiragana(term);
+            if let Some(found) = all_vocab.iter().find(|v| v.reading == term_hira) {
+                return Ok(Some(found.clone()));
+            }
+        }
+
+        Ok(None)
     }
 
     pub fn delete_vocab(&self, id: &str) -> Result<(), String> {
@@ -965,6 +1177,10 @@ fn row_to_book(r: &rusqlite::Row<'_>) -> rusqlite::Result<Book> {
         added_at: r.get(18)?,
         updated_at: r.get(19)?,
         writing_mode: r.get(20)?,
+        margin_top_px: r.get(21)?,
+        margin_bottom_px: r.get(22)?,
+        margin_horizontal_px: r.get(23)?,
+        paragraph_spacing_em: r.get(24)?,
     })
 }
 
@@ -978,6 +1194,10 @@ fn row_to_app_preferences(r: &rusqlite::Row<'_>) -> rusqlite::Result<AppPreferen
         hover_lookup_enabled: r.get::<_, i32>(5)? != 0,
         updated_at: r.get(6)?,
         accent_color: r.get(7)?,
+        margin_top_px: r.get(8)?,
+        margin_bottom_px: r.get(9)?,
+        margin_horizontal_px: r.get(10)?,
+        paragraph_spacing_em: r.get(11)?,
     })
 }
 
@@ -1000,7 +1220,26 @@ fn row_to_note(r: &rusqlite::Row<'_>) -> rusqlite::Result<Note> {
     })
 }
 
+fn merge_surface_forms(lemma: &str, existing: &[String], incoming: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    seen.insert(lemma.to_string());
+
+    for raw in existing.iter().chain(incoming.iter()) {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if seen.insert(trimmed.to_string()) {
+            out.push(trimmed.to_string());
+        }
+    }
+    out
+}
+
 fn row_to_vocab(r: &rusqlite::Row<'_>) -> rusqlite::Result<GlobalVocab> {
+    let surface_forms_json: String = r.get(6)?;
+    let surface_forms: Vec<String> = serde_json::from_str(&surface_forms_json).unwrap_or_default();
     Ok(GlobalVocab {
         id: r.get(0)?,
         lemma: r.get(1)?,
@@ -1008,9 +1247,10 @@ fn row_to_vocab(r: &rusqlite::Row<'_>) -> rusqlite::Result<GlobalVocab> {
         status: r.get(3)?,
         custom_note: r.get(4)?,
         gloss_summary: r.get(5)?,
-        encounter_count: r.get(6)?,
-        created_at: r.get(7)?,
-        updated_at: r.get(8)?,
+        surface_forms,
+        encounter_count: r.get(7)?,
+        created_at: r.get(8)?,
+        updated_at: r.get(9)?,
     })
 }
 
@@ -1559,12 +1799,17 @@ impl DictDb {
                             definitions,
                             tags,
                             matched_surface: slice.clone(),
+                            matched_term: cand.term.clone(),
                             deinflection_reasons: cand.reasons.clone(),
                         })
                     })
                     .map_err(|e| e.to_string())?;
 
                 for item in found.flatten() {
+                    if !cand.reasons.is_empty() && !rules_match_term_rules(cand.rules, &item.rules)
+                    {
+                        continue;
+                    }
                     matched_this_len = true;
                     let key = (
                         item.dictionary_title.clone(),
@@ -1605,22 +1850,40 @@ impl DictDb {
             }
         }
 
-        // Sort: longest matched surface first, then fewer deinflection steps, then higher score
+        // Sort: longest matched surface first, then fewer deinflection steps,
+        // then exact expression match before reading-only match, then higher score
         all_entries.sort_by(|a, b| {
+            let a_exact_expr = a.expression == a.matched_term;
+            let b_exact_expr = b.expression == b.matched_term;
             b.matched_surface
                 .chars()
                 .count()
                 .cmp(&a.matched_surface.chars().count())
                 .then(a.deinflection_reasons.len().cmp(&b.deinflection_reasons.len()))
+                .then(b_exact_expr.cmp(&a_exact_expr))
                 .then(b.score.cmp(&a.score))
         });
 
-        // Look up matching Global Vocabulary entry for top headword (or raw query)
-        let global_vocab = if let Some(top) = all_entries.first() {
-            user_db.find_vocab_by_lemma(&top.expression)?
-        } else {
-            user_db.find_vocab_by_lemma(query)?
+        // Look up matching Global Vocabulary entry across query, deinflected matched_term,
+        // and returned dictionary headwords/readings so saved kana & homophone entries match.
+        let mut vocab_terms: Vec<String> = Vec::new();
+        let mut push_term = |t: &str| {
+            let trimmed = t.trim();
+            if !trimmed.is_empty() && !vocab_terms.iter().any(|x| x == trimmed) {
+                vocab_terms.push(trimmed.to_string());
+            }
         };
+        push_term(query);
+        for entry in &all_entries {
+            push_term(&entry.matched_term);
+        }
+        for entry in &all_entries {
+            push_term(&entry.expression);
+        }
+        for entry in &all_entries {
+            push_term(&entry.reading);
+        }
+        let global_vocab = user_db.find_vocab_for_terms(&vocab_terms)?;
 
         Ok(DictLookupResult {
             query: query.to_string(),
@@ -1811,6 +2074,10 @@ mod tests {
             font_family: None,
             font_size_px: None,
             line_height: None,
+            paragraph_spacing_em: None,
+            margin_top_px: None,
+            margin_bottom_px: None,
+            margin_horizontal_px: None,
             flow: None,
             reading_time_ms: 0,
             added_at: 0,
@@ -1841,10 +2108,12 @@ mod tests {
                 status: "learning".into(),
                 custom_note: "to eat".into(),
                 gloss_summary: "to eat".into(),
+                surface_forms: vec!["たべる".into()],
             })
             .unwrap();
         assert_eq!(v1.reading, "たべる");
         assert_eq!(v1.encounter_count, 1);
+        assert_eq!(v1.surface_forms, vec!["たべる"]);
 
         let v2 = db
             .upsert_vocab(&UpsertVocabInput {
@@ -1853,11 +2122,13 @@ mod tests {
                 status: "known".into(),
                 custom_note: "mastered!".into(),
                 gloss_summary: "".into(),
+                surface_forms: vec!["タベル".into()],
             })
             .unwrap();
         assert_eq!(v2.encounter_count, 2);
         assert_eq!(v2.status, "known");
         assert_eq!(v2.gloss_summary, "to eat");
+        assert_eq!(v2.surface_forms, vec!["たべる", "タベル"]);
     }
 
     #[test]
@@ -2194,6 +2465,10 @@ mod tests {
                     font_family: None,
                     font_size_px: None,
                     line_height: None,
+                    paragraph_spacing_em: None,
+                    margin_top_px: None,
+                    margin_bottom_px: None,
+                    margin_horizontal_px: None,
                     flow: None,
                     reset_appearance: None,
                 })
@@ -2219,6 +2494,10 @@ mod tests {
         assert_eq!(defaults.theme, "sepia");
         assert_eq!(defaults.accent_color, "sakura");
         assert_eq!(defaults.font_size_px, 20);
+        assert!((defaults.paragraph_spacing_em - 0.85).abs() < 1e-6);
+        assert_eq!(defaults.margin_top_px, 44);
+        assert_eq!(defaults.margin_bottom_px, 44);
+        assert_eq!(defaults.margin_horizontal_px, 44);
         assert_eq!(defaults.flow, "paginated");
         assert!(defaults.hover_lookup_enabled);
 
@@ -2229,6 +2508,10 @@ mod tests {
                 font_family: None,
                 font_size_px: Some(24),
                 line_height: Some(2.2),
+                paragraph_spacing_em: Some(1.2),
+                margin_top_px: Some(20),
+                margin_bottom_px: Some(72),
+                margin_horizontal_px: Some(96),
                 flow: Some("scrolled".into()),
                 hover_lookup_enabled: Some(false),
             })
@@ -2237,6 +2520,10 @@ mod tests {
         assert_eq!(updated_prefs.accent_color, "sky");
         assert_eq!(updated_prefs.font_size_px, 24);
         assert_eq!(updated_prefs.line_height, 2.2);
+        assert!((updated_prefs.paragraph_spacing_em - 1.2).abs() < 1e-6);
+        assert_eq!(updated_prefs.margin_top_px, 20);
+        assert_eq!(updated_prefs.margin_bottom_px, 72);
+        assert_eq!(updated_prefs.margin_horizontal_px, 96);
         assert_eq!(updated_prefs.flow, "scrolled");
         assert!(!updated_prefs.hover_lookup_enabled);
 
@@ -2258,6 +2545,10 @@ mod tests {
             font_family: None,
             font_size_px: None,
             line_height: None,
+            paragraph_spacing_em: None,
+            margin_top_px: None,
+            margin_bottom_px: None,
+            margin_horizontal_px: None,
             flow: None,
             reading_time_ms: 0,
             added_at: 0,
@@ -2276,6 +2567,10 @@ mod tests {
                 font_family: Some("\"Noto Serif JP\", serif".into()),
                 font_size_px: Some(26),
                 line_height: Some(2.4),
+                paragraph_spacing_em: Some(1.5),
+                margin_top_px: Some(16),
+                margin_bottom_px: Some(80),
+                margin_horizontal_px: Some(120),
                 flow: Some("paginated".into()),
                 reset_appearance: None,
             })
@@ -2284,6 +2579,10 @@ mod tests {
         assert_eq!(overridden.writing_mode.as_deref(), Some("horizontal"));
         assert_eq!(overridden.theme.as_deref(), Some("paper"));
         assert_eq!(overridden.font_size_px, Some(26));
+        assert_eq!(overridden.paragraph_spacing_em, Some(1.5));
+        assert_eq!(overridden.margin_top_px, Some(16));
+        assert_eq!(overridden.margin_bottom_px, Some(80));
+        assert_eq!(overridden.margin_horizontal_px, Some(120));
         assert_eq!(overridden.flow.as_deref(), Some("paginated"));
 
         let progressed = db
@@ -2311,6 +2610,10 @@ mod tests {
                 font_family: None,
                 font_size_px: None,
                 line_height: None,
+                paragraph_spacing_em: None,
+                margin_top_px: None,
+                margin_bottom_px: None,
+                margin_horizontal_px: None,
                 flow: None,
                 reset_appearance: Some(true),
             })
@@ -2319,6 +2622,10 @@ mod tests {
         assert!(reset.font_family.is_none());
         assert!(reset.font_size_px.is_none());
         assert!(reset.line_height.is_none());
+        assert!(reset.paragraph_spacing_em.is_none());
+        assert!(reset.margin_top_px.is_none());
+        assert!(reset.margin_bottom_px.is_none());
+        assert!(reset.margin_horizontal_px.is_none());
         assert!(reset.flow.is_none());
         assert!(reset.force_ltr);
         assert_eq!(reset.writing_mode.as_deref(), Some("horizontal"));
@@ -2335,6 +2642,10 @@ mod tests {
                 font_family: None,
                 font_size_px: None,
                 line_height: None,
+                paragraph_spacing_em: None,
+                margin_top_px: None,
+                margin_bottom_px: None,
+                margin_horizontal_px: None,
                 flow: None,
                 reset_appearance: None,
             })
@@ -2365,6 +2676,10 @@ mod tests {
             font_family: None,
             font_size_px: None,
             line_height: None,
+            paragraph_spacing_em: None,
+            margin_top_px: None,
+            margin_bottom_px: None,
+            margin_horizontal_px: None,
             flow: None,
             reading_time_ms: 0,
             added_at: 0,
@@ -2434,6 +2749,10 @@ mod tests {
             font_family: None,
             font_size_px: None,
             line_height: None,
+            paragraph_spacing_em: None,
+            margin_top_px: None,
+            margin_bottom_px: None,
+            margin_horizontal_px: None,
             flow: None,
             reading_time_ms: 0,
             added_at: 0,
@@ -2633,5 +2952,258 @@ mod tests {
             })
             .unwrap();
         assert_eq!(newer.excerpt.as_deref(), Some("新しい抜粋テキスト"));
+    }
+
+    #[test]
+    fn user_db_v8_migrates_surface_forms_and_dict_lookup_resolves_matched_term_and_rules() {
+        let dir = tempdir().unwrap();
+        let user_path = dir.path().join("v7_user.db");
+        {
+            let conn = Connection::open(&user_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE global_vocab (
+                     id TEXT PRIMARY KEY,
+                     lemma TEXT NOT NULL,
+                     reading TEXT NOT NULL,
+                     status TEXT NOT NULL DEFAULT 'learning',
+                     custom_note TEXT NOT NULL DEFAULT '',
+                     gloss_summary TEXT NOT NULL DEFAULT '',
+                     encounter_count INTEGER NOT NULL DEFAULT 1,
+                     created_at INTEGER NOT NULL,
+                     updated_at INTEGER NOT NULL,
+                     deleted_at INTEGER,
+                     UNIQUE(lemma, reading)
+                 );
+                 INSERT INTO global_vocab (id, lemma, reading, status, custom_note, gloss_summary, encounter_count, created_at, updated_at)
+                     VALUES ('v-old', '古書店', 'こしょてん', 'learning', '', 'used bookstore', 1, 1, 1);
+                 PRAGMA user_version = 7;",
+            )
+            .unwrap();
+        }
+
+        let user_db = UserDb::open(&user_path).unwrap();
+        let existing = user_db.list_vocab().unwrap();
+        assert_eq!(existing.len(), 1);
+        assert!(existing[0].surface_forms.is_empty());
+
+        // Save Hiragana word with linked Kanji headword in surface_forms
+        let saved = user_db
+            .upsert_vocab(&UpsertVocabInput {
+                lemma: "うなずく".into(),
+                reading: "うなずく".into(),
+                status: "learning".into(),
+                custom_note: "nod".into(),
+                gloss_summary: "to nod".into(),
+                surface_forms: vec!["頷く".into()],
+            })
+            .unwrap();
+        assert_eq!(saved.lemma, "うなずく");
+        assert_eq!(saved.surface_forms, vec!["頷く"]);
+
+        let dict_db = DictDb::open(&dir.path().join("dict.db")).unwrap();
+        dict_db.seed_test_terms(
+            dict_catalog::JMDICT_EN_PACK_ID,
+            "JMdict (English)",
+            &[
+                ("頷く", "うなずく", "v5", 900, "v5k vi", &["to nod"]),
+                ("あなる", "あなる", "n", 100, "n", &["dummy noun"]),
+            ],
+        );
+
+        // Conjugated Hiragana lookup returns matched_term = "うなずく" and finds saved vocab
+        let res_hira = dict_db.lookup("うなずいた", &user_db).unwrap();
+        assert_eq!(res_hira.matched_length, 5);
+        assert_eq!(res_hira.entries.len(), 1);
+        assert_eq!(res_hira.entries[0].expression, "頷く");
+        assert_eq!(res_hira.entries[0].matched_term, "うなずく");
+        assert_eq!(
+            res_hira.global_vocab.as_ref().map(|v| v.lemma.as_str()),
+            Some("うなずく")
+        );
+
+        // Conjugated Kanji lookup also resolves the same saved vocab via surface_forms
+        let res_kanji = dict_db.lookup("頷いた", &user_db).unwrap();
+        assert_eq!(res_kanji.entries.len(), 1);
+        assert_eq!(res_kanji.entries[0].matched_term, "頷く");
+        assert_eq!(
+            res_kanji.global_vocab.as_ref().map(|v| v.lemma.as_str()),
+            Some("うなずく")
+        );
+
+        // Deinflection rules filter rejects noun rows ("n") when verb deinflection generated the term
+        let res_false_noun = dict_db.lookup("あなた", &user_db).unwrap();
+        assert!(
+            !res_false_noun.entries.iter().any(|e| e.expression == "あなる"),
+            "noun should not falsely match verb past deinflection"
+        );
+    }
+
+    #[test]
+    fn user_db_v9_migration_adds_margin_columns_and_clamps_bounds() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("legacy_v8.db");
+
+        // Seed a v8 database lacking margin columns
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE books (
+                     book_hash TEXT PRIMARY KEY,
+                     title TEXT NOT NULL,
+                     author TEXT NOT NULL DEFAULT '',
+                     cover_data_url TEXT,
+                     file_path TEXT NOT NULL,
+                     original_dir TEXT NOT NULL DEFAULT 'rtl',
+                     force_ltr INTEGER NOT NULL DEFAULT 0,
+                     writing_mode TEXT,
+                     furigana_mode TEXT NOT NULL DEFAULT 'show',
+                     auto_furigana INTEGER NOT NULL DEFAULT 0,
+                     last_cfi TEXT,
+                     progress REAL NOT NULL DEFAULT 0.0,
+                     last_chapter TEXT,
+                     theme TEXT,
+                     font_family TEXT,
+                     font_size_px INTEGER,
+                     line_height REAL,
+                     flow TEXT,
+                     reading_time_ms INTEGER NOT NULL DEFAULT 0,
+                     added_at INTEGER NOT NULL,
+                     updated_at INTEGER NOT NULL,
+                     deleted_at INTEGER
+                 );
+                 CREATE TABLE app_preferences (
+                     id INTEGER PRIMARY KEY CHECK (id = 1),
+                     theme TEXT NOT NULL DEFAULT 'sepia',
+                     accent_color TEXT NOT NULL DEFAULT 'sakura',
+                     font_family TEXT NOT NULL,
+                     font_size_px INTEGER NOT NULL DEFAULT 20,
+                     line_height REAL NOT NULL DEFAULT 2.0,
+                     flow TEXT NOT NULL DEFAULT 'paginated',
+                     hover_lookup_enabled INTEGER NOT NULL DEFAULT 1,
+                     updated_at INTEGER NOT NULL
+                 );
+                 INSERT INTO app_preferences (id, theme, accent_color, font_family, font_size_px, line_height, flow, hover_lookup_enabled, updated_at)
+                 VALUES (1, 'paper', 'matcha', 'serif', 22, 1.9, 'paginated', 1, 100);
+                 INSERT INTO books (book_hash, title, author, file_path, added_at, updated_at)
+                 VALUES ('v8book', '旧本', '著者', 'v8.epub', 100, 100);
+                 PRAGMA user_version = 8;",
+            )
+            .unwrap();
+        }
+
+        let db = UserDb::open(&db_path).unwrap();
+        let prefs = db.get_app_preferences().unwrap();
+        assert_eq!(prefs.margin_top_px, 44);
+        assert_eq!(prefs.margin_bottom_px, 44);
+        assert_eq!(prefs.margin_horizontal_px, 44);
+
+        let clamped = db
+            .update_app_preferences(&AppPreferencesUpdate {
+                theme: None,
+                accent_color: None,
+                font_family: None,
+                font_size_px: None,
+                line_height: None,
+                paragraph_spacing_em: Some(5.0),
+                margin_top_px: Some(-10),
+                margin_bottom_px: Some(500),
+                margin_horizontal_px: Some(999),
+                flow: None,
+                hover_lookup_enabled: None,
+            })
+            .unwrap();
+        assert_eq!(clamped.margin_top_px, 0);
+        assert_eq!(clamped.margin_bottom_px, 120);
+        assert_eq!(clamped.margin_horizontal_px, 240);
+        assert!((clamped.paragraph_spacing_em - 2.0).abs() < 1e-6);
+
+        let book = db.get_book("v8book").unwrap().unwrap();
+        assert!(book.margin_top_px.is_none());
+        assert!(book.margin_bottom_px.is_none());
+        assert!(book.margin_horizontal_px.is_none());
+        assert!(book.paragraph_spacing_em.is_none());
+    }
+
+    #[test]
+    fn user_db_v10_migration_adds_paragraph_spacing_and_clamps_bounds() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("legacy_v9.db");
+
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE books (
+                     book_hash TEXT PRIMARY KEY,
+                     title TEXT NOT NULL,
+                     author TEXT NOT NULL DEFAULT '',
+                     cover_data_url TEXT,
+                     file_path TEXT NOT NULL,
+                     original_dir TEXT NOT NULL DEFAULT 'rtl',
+                     force_ltr INTEGER NOT NULL DEFAULT 0,
+                     writing_mode TEXT,
+                     furigana_mode TEXT NOT NULL DEFAULT 'show',
+                     auto_furigana INTEGER NOT NULL DEFAULT 0,
+                     last_cfi TEXT,
+                     progress REAL NOT NULL DEFAULT 0.0,
+                     last_chapter TEXT,
+                     theme TEXT,
+                     font_family TEXT,
+                     font_size_px INTEGER,
+                     line_height REAL,
+                     margin_top_px INTEGER,
+                     margin_bottom_px INTEGER,
+                     margin_horizontal_px INTEGER,
+                     flow TEXT,
+                     reading_time_ms INTEGER NOT NULL DEFAULT 0,
+                     added_at INTEGER NOT NULL,
+                     updated_at INTEGER NOT NULL,
+                     deleted_at INTEGER
+                 );
+                 CREATE TABLE app_preferences (
+                     id INTEGER PRIMARY KEY CHECK (id = 1),
+                     theme TEXT NOT NULL DEFAULT 'sepia',
+                     accent_color TEXT NOT NULL DEFAULT 'sakura',
+                     font_family TEXT NOT NULL,
+                     font_size_px INTEGER NOT NULL DEFAULT 20,
+                     line_height REAL NOT NULL DEFAULT 2.0,
+                     margin_top_px INTEGER NOT NULL DEFAULT 44,
+                     margin_bottom_px INTEGER NOT NULL DEFAULT 44,
+                     margin_horizontal_px INTEGER NOT NULL DEFAULT 44,
+                     flow TEXT NOT NULL DEFAULT 'paginated',
+                     hover_lookup_enabled INTEGER NOT NULL DEFAULT 1,
+                     updated_at INTEGER NOT NULL
+                 );
+                 INSERT INTO app_preferences (id, theme, accent_color, font_family, font_size_px, line_height, margin_top_px, margin_bottom_px, margin_horizontal_px, flow, hover_lookup_enabled, updated_at)
+                 VALUES (1, 'sepia', 'sakura', 'serif', 20, 2.0, 44, 44, 44, 'paginated', 1, 100);
+                 INSERT INTO books (book_hash, title, author, file_path, added_at, updated_at)
+                 VALUES ('v9book', '九巻', '著者', 'v9.epub', 100, 100);
+                 PRAGMA user_version = 9;",
+            )
+            .unwrap();
+        }
+
+        let db = UserDb::open(&db_path).unwrap();
+        let prefs = db.get_app_preferences().unwrap();
+        assert!((prefs.paragraph_spacing_em - 0.85).abs() < 1e-6);
+
+        let neg = db
+            .update_app_preferences(&AppPreferencesUpdate {
+                theme: None,
+                accent_color: None,
+                font_family: None,
+                font_size_px: None,
+                line_height: None,
+                paragraph_spacing_em: Some(-0.5),
+                margin_top_px: None,
+                margin_bottom_px: None,
+                margin_horizontal_px: None,
+                flow: None,
+                hover_lookup_enabled: None,
+            })
+            .unwrap();
+        assert!((neg.paragraph_spacing_em - 0.0).abs() < 1e-6);
+
+        let book = db.get_book("v9book").unwrap().unwrap();
+        assert!(book.paragraph_spacing_em.is_none());
     }
 }

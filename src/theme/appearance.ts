@@ -53,7 +53,24 @@ export const TYPOGRAPHY_LIMITS = {
   fontSizePx: { min: 15, max: 30, step: 1 },
   lineHeight: { min: 1.6, max: 2.6, step: 0.1 },
   lineHeightInt: { min: 160, max: 260, step: 10 },
+  paragraphSpacingEm: { min: 0, max: 2.0, step: 0.1 },
+  paragraphSpacingInt: { min: 0, max: 200, step: 10 },
+  marginTopPx: { min: 0, max: 120, step: 4 },
+  marginBottomPx: { min: 0, max: 120, step: 4 },
+  marginHorizontalPx: { min: 0, max: 240, step: 4 },
 } as const
+
+export const BOOK_APPEARANCE_OVERRIDE_KEYS = [
+  'theme',
+  'fontFamily',
+  'fontSizePx',
+  'lineHeight',
+  'paragraphSpacingEm',
+  'marginTopPx',
+  'marginBottomPx',
+  'marginHorizontalPx',
+  'flow',
+] as const
 
 export const LAYOUT_TOKENS = {
   padPageX: '32px',
@@ -77,6 +94,10 @@ export const DEFAULT_APP_PREFERENCES: AppPreferences = {
   fontFamily: READING_FONTS[0].value,
   fontSizePx: 20,
   lineHeight: 2.0,
+  paragraphSpacingEm: 0.85,
+  marginTopPx: 44,
+  marginBottomPx: 44,
+  marginHorizontalPx: 44,
   flow: 'paginated',
   hoverLookupEnabled: true,
   updatedAt: 0,
@@ -113,7 +134,6 @@ export type VocabHighlightKind = 'learning' | 'annotated' | 'new'
 
 export interface VocabHighlightStyle {
   bg: string
-  underline: string
 }
 
 export interface ThemeReaderTokens {
@@ -195,15 +215,15 @@ const DARK_PASTELS: PastelScale = {
 }
 
 const LIGHT_VOCAB_HIGHLIGHTS: Record<VocabHighlightKind, VocabHighlightStyle> = {
-  learning: { bg: 'rgba(238, 214, 156, 0.36)', underline: 'dotted #9E751C 1.5px' },
-  annotated: { bg: 'rgba(206, 194, 228, 0.34)', underline: 'solid #7D65B0 1.5px' },
-  new: { bg: 'rgba(234, 184, 192, 0.34)', underline: 'wavy #B55767 1.2px' },
+  learning: { bg: 'rgba(238, 214, 156, 0.36)' },
+  annotated: { bg: 'rgba(206, 194, 228, 0.34)' },
+  new: { bg: 'rgba(234, 184, 192, 0.34)' },
 }
 
 const DARK_VOCAB_HIGHLIGHTS: Record<VocabHighlightKind, VocabHighlightStyle> = {
-  learning: { bg: 'rgba(238, 214, 156, 0.18)', underline: 'dotted #C89B3C 1.5px' },
-  annotated: { bg: 'rgba(206, 194, 228, 0.20)', underline: 'solid #927BBF 1.5px' },
-  new: { bg: 'rgba(234, 184, 192, 0.20)', underline: 'wavy #D17B88 1.2px' },
+  learning: { bg: 'rgba(238, 214, 156, 0.18)' },
+  annotated: { bg: 'rgba(206, 194, 228, 0.20)' },
+  new: { bg: 'rgba(234, 184, 192, 0.20)' },
 }
 
 function createTheme(params: {

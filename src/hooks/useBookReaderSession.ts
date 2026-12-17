@@ -32,6 +32,7 @@ export interface BookReaderSession {
   handleRelocate: (loc: ReadingLocation) => void
   flushProgress: () => void
   getRestoreTargetCfi: (bookHash: string, savedCfi: string | null) => string | null
+  updateBookAppearance: (patch: Omit<BookSettingsUpdate, 'bookHash'>) => void
   setBookTheme: (theme: ReaderTheme) => void
   setBookWritingMode: (writingMode: WritingMode) => void
   setBookForceLtr: (forceLtr: boolean) => void
@@ -186,6 +187,7 @@ export function useBookReaderSession(activeBook: Book | null): BookReaderSession
     handleRelocate,
     flushProgress,
     getRestoreTargetCfi,
+    updateBookAppearance: mutateBook,
     setBookTheme: useCallback((theme: ReaderTheme) => mutateBook({ theme }), [mutateBook]),
     setBookWritingMode: useCallback(
       (writingMode: WritingMode) =>

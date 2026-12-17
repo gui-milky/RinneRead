@@ -3,6 +3,7 @@ pub mod epub;
 pub mod models;
 pub mod nlp;
 
+use base64::Engine as _;
 use std::collections::HashSet;
 use std::fs;
 use std::path::PathBuf;
@@ -455,6 +456,65 @@ async fn export_text_file(
     .map_err(|e| format!("Export task failed: {e}"))?
 }
 
+fn decode_export_binary(extension: &str, data_base64: &str) -> Result<(String, Vec<u8>), String> {
+    let ext = extension.trim().to_ascii_lowercase();
+    if !matches!(
+        ext.as_str(),
+        "png" | "jpg" | "jpeg" | "webp" | "gif" | "svg" | "avif"
+    ) {
+        return Err(format!("Unsupported image export format: {extension}"));
+    }
+
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(data_base64)
+        .map_err(|e| format!("Invalid image export payload: {e}"))?;
+    Ok((ext, bytes))
+}
+
+#[tauri::command]
+async fn export_binary_file(
+    default_name: String,
+    extension: String,
+    data_base64: String,
+    app: AppHandle,
+) -> Result<bool, String> {
+    let (ext, bytes) = decode_export_binary(&extension, &data_base64)?;
+
+    let safe_name = PathBuf::from(&default_name)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| format!("rinneread-illustration.{ext}"));
+
+    tauri::async_runtime::spawn_blocking(move || {
+        let filter_name = ext.to_ascii_uppercase();
+        let chosen = app
+            .dialog()
+            .file()
+            .set_file_name(&safe_name)
+            .add_filter(&filter_name, &[ext.as_str()])
+            .blocking_save_file();
+
+        let Some(file_path) = chosen else {
+            return Ok(false);
+        };
+
+        let target = match file_path {
+            FilePath::Path(p) => p,
+            FilePath::Url(url) => url
+                .to_file_path()
+                .map_err(|_| "Selected export target is not a local file path".to_string())?,
+        };
+
+        fs::write(&target, bytes)
+            .map_err(|e| format!("Failed writing image export file: {e}"))?;
+        Ok(true)
+    })
+    .await
+    .map_err(|e| format!("Image export task failed: {e}"))?
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -509,9 +569,15 @@ pub fn run() {
 
             if let Some(dict_path) = bundled_vibrato {
                 let tokenizer_bg = Arc::clone(&tokenizer);
+                let app_handle = app.handle().clone();
                 std::thread::spawn(move || {
-                    if let Err(err) = tokenizer_bg.load_vibrato_dict(&dict_path) {
-                        eprintln!("Warning: failed loading bundled Vibrato IPADIC dictionary: {err}");
+                    match tokenizer_bg.load_vibrato_dict(&dict_path) {
+                        Ok(()) => {
+                            let _ = app_handle.emit("nlp-ready", ());
+                        }
+                        Err(err) => {
+                            eprintln!("Warning: failed loading bundled Vibrato IPADIC dictionary: {err}");
+                        }
                     }
                 });
             } else {
@@ -559,7 +625,29 @@ pub fn run() {
             remove_managed_dictionary,
             get_nlp_status,
             export_text_file,
+            export_binary_file,
         ])
         .run(tauri::generate_context!())
         .expect("error while running RinneRead");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::decode_export_binary;
+
+    #[test]
+    fn decode_export_binary_accepts_supported_image_extensions() {
+        let (ext, bytes) = decode_export_binary(" PNG ", "iVBORw0K").expect("valid png");
+        assert_eq!(ext, "png");
+        assert_eq!(bytes, b"\x89PNG\r\n");
+
+        let (jpg_ext, _) = decode_export_binary("jpeg", "AAAA").expect("valid jpeg");
+        assert_eq!(jpg_ext, "jpeg");
+    }
+
+    #[test]
+    fn decode_export_binary_rejects_unsupported_extensions_and_bad_base64() {
+        assert!(decode_export_binary("exe", "AAAA").is_err());
+        assert!(decode_export_binary("png", "not-valid-base64!!!").is_err());
+    }
 }

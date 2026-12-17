@@ -1,13 +1,20 @@
 import { useEffect, useMemo, useState, type Ref } from 'react'
 import { BookmarkPlus, Check, Search, StickyNote, X } from 'lucide-react'
 import { useVocab } from '@/state/VocabContext'
-import { groupDictEntries } from '@/engines/dictionaryGrouping'
+import {
+  findMatchingVocabForGroup,
+  groupDictEntries,
+  isPartialSelectionMatch,
+  resolvePageLemmaForGroup,
+  resolveVocabSaveTarget,
+} from '@/engines/dictionaryGrouping'
 import { VOCAB_STATUS_ORDER, VOCAB_STATUS_STYLES } from '@/theme/appearance'
 import type { DictLookupResult, VocabStatus } from '@/types/models'
 
 interface DictionaryPopoverProps {
   lookup: DictLookupResult | null
   loading: boolean
+  isExplicitSelection?: boolean
   position: {
     top: number
     left: number
@@ -27,6 +34,7 @@ interface DictionaryPopoverProps {
 export function DictionaryPopover({
   lookup,
   loading,
+  isExplicitSelection = false,
   position,
   containerRef,
   onMouseEnter,
@@ -42,7 +50,13 @@ export function DictionaryPopover({
     [lookup]
   )
 
+  const partialMatch = useMemo(
+    () => isPartialSelectionMatch(lookup, isExplicitSelection),
+    [lookup, isExplicitSelection]
+  )
+
   const [activeGroupIndex, setActiveGroupIndex] = useState(0)
+  const [saveTargetMode, setSaveTargetMode] = useState<'selection' | 'dictionary'>('dictionary')
   const [searchOpen, setSearchOpen] = useState(false)
   const [manualQuery, setManualQuery] = useState('')
   const [noteOpen, setNoteOpen] = useState(false)
@@ -54,52 +68,74 @@ export function DictionaryPopover({
     let initialIndex = 0
     if (groupedWords.length > 1 && lookup?.globalVocab) {
       const target = lookup.globalVocab
+      const targetForms = new Set([target.lemma, ...(target.surfaceForms ?? [])])
       const exactIdx = groupedWords.findIndex(
-        (g) => g.expression === target.lemma && g.reading === target.reading
+        (g) =>
+          (targetForms.has(g.expression) || targetForms.has(resolvePageLemmaForGroup(g))) &&
+          g.reading === target.reading
       )
       if (exactIdx >= 0) {
         initialIndex = exactIdx
       } else {
-        const lemmaIdx = groupedWords.findIndex((g) => g.expression === target.lemma)
+        const lemmaIdx = groupedWords.findIndex(
+          (g) => targetForms.has(g.expression) || targetForms.has(resolvePageLemmaForGroup(g))
+        )
         if (lemmaIdx >= 0) initialIndex = lemmaIdx
       }
     }
     setActiveGroupIndex(initialIndex)
+    setSaveTargetMode(partialMatch ? 'selection' : 'dictionary')
     setSearchOpen(false)
     setNoteOpen(false)
     setSavedFeedback(false)
     if (lookup?.query) {
       setManualQuery(lookup.query)
     }
-  }, [lookup, groupedWords])
+  }, [lookup, groupedWords, partialMatch])
 
   const activeGroup = groupedWords[activeGroupIndex] ?? groupedWords[0] ?? null
+  const preferRawSelection = partialMatch && saveTargetMode === 'selection'
+  const rawQuery = lookup?.query?.trim() ?? ''
 
   const fallbackVocab = useMemo(() => {
-    if (activeGroup) return null
-    if (lookup?.globalVocab) return lookup.globalVocab
-    const q = lookup?.query?.trim()
-    if (!q) return null
-    return vocabList.find((v) => v.lemma === q || v.reading === q) ?? null
-  }, [activeGroup, lookup, vocabList])
+    if (activeGroup && !preferRawSelection) return null
+    if (!preferRawSelection && lookup?.globalVocab) return lookup.globalVocab
+    if (!rawQuery) return null
+    return (
+      vocabList.find(
+        (v) =>
+          v.lemma === rawQuery ||
+          (v.surfaceForms ?? []).includes(rawQuery) ||
+          (!preferRawSelection && v.reading === rawQuery)
+      ) ?? null
+    )
+  }, [activeGroup, preferRawSelection, lookup, rawQuery, vocabList])
 
   const existingVocab = useMemo(() => {
-    if (!activeGroup) return fallbackVocab
-    const exactMatch = vocabList.find(
-      (v) => v.lemma === activeGroup.expression && v.reading === activeGroup.reading
-    )
-    if (exactMatch) return exactMatch
-    const lemmaMatch = vocabList.find((v) => v.lemma === activeGroup.expression)
-    if (lemmaMatch) return lemmaMatch
-    if (
-      activeGroupIndex === 0 &&
-      lookup?.globalVocab &&
-      lookup.globalVocab.lemma === activeGroup.expression
-    ) {
-      return lookup.globalVocab
+    if (!activeGroup || preferRawSelection) return fallbackVocab
+    const matched = findMatchingVocabForGroup(vocabList, activeGroup)
+    if (matched) return matched
+    if (activeGroupIndex === 0 && lookup?.globalVocab) {
+      const gv = lookup.globalVocab
+      const pageLemma = resolvePageLemmaForGroup(activeGroup)
+      const forms = new Set([gv.lemma, ...(gv.surfaceForms ?? [])])
+      if (forms.has(activeGroup.expression) || forms.has(pageLemma)) {
+        return gv
+      }
     }
     return null
-  }, [activeGroup, fallbackVocab, activeGroupIndex, vocabList, lookup])
+  }, [activeGroup, preferRawSelection, fallbackVocab, activeGroupIndex, vocabList, lookup])
+
+  const saveTarget = useMemo(
+    () =>
+      resolveVocabSaveTarget({
+        lookup,
+        activeGroup,
+        existingVocab,
+        preferRawSelection,
+      }),
+    [lookup, activeGroup, existingVocab, preferRawSelection]
+  )
 
   useEffect(() => {
     if (existingVocab) {
@@ -110,22 +146,19 @@ export function DictionaryPopover({
       setVocabNote('')
     }
     setSavedFeedback(false)
-  }, [existingVocab, activeGroup?.key])
+  }, [existingVocab, activeGroup?.key, saveTargetMode])
 
   const handleSaveGlobalVocab = async (overrideStatus?: VocabStatus) => {
-    const lemma = activeGroup?.expression || fallbackVocab?.lemma || lookup?.query?.trim()
-    if (!lemma) return
-    const reading = activeGroup?.reading || fallbackVocab?.reading || lemma
+    if (!saveTarget) return
     const status = overrideStatus ?? vocabStatus
-    const glossSummary =
-      activeGroup?.definitions.slice(0, 2).join('; ') ?? fallbackVocab?.glossSummary ?? ''
     setVocabStatus(status)
     await upsertVocab({
-      lemma,
-      reading,
+      lemma: saveTarget.lemma,
+      reading: saveTarget.reading,
       status,
       customNote: vocabNote.trim(),
-      glossSummary,
+      glossSummary: saveTarget.glossSummary,
+      surfaceForms: saveTarget.surfaceForms,
     })
     setSavedFeedback(true)
     window.setTimeout(() => setSavedFeedback(false), 1600)
@@ -405,7 +438,7 @@ export function DictionaryPopover({
       </div>
 
       {/* Compact Global Vocabulary Footer */}
-      {(activeGroup || fallbackVocab) && (
+      {saveTarget && (
         <div
           className="shrink-0 px-panel py-3 border-t space-y-field"
           style={{
@@ -413,6 +446,41 @@ export function DictionaryPopover({
             borderColor: 'var(--border-subtle)',
           }}
         >
+          {partialMatch && activeGroup && rawQuery && (
+            <div className="flex items-center gap-1 flex-wrap">
+              <button
+                type="button"
+                onClick={() => setSaveTargetMode('selection')}
+                className="px-2 py-0.5 rounded-full text-[11px] border cursor-pointer transition-colors"
+                style={{
+                  backgroundColor:
+                    saveTargetMode === 'selection' ? 'var(--accent-soft)' : 'var(--bg-surface)',
+                  borderColor:
+                    saveTargetMode === 'selection' ? 'var(--accent)' : 'var(--border-subtle)',
+                  color:
+                    saveTargetMode === 'selection' ? 'var(--accent-deep)' : 'var(--ink-secondary)',
+                }}
+              >
+                Selected: 「{rawQuery}」
+              </button>
+              <button
+                type="button"
+                onClick={() => setSaveTargetMode('dictionary')}
+                className="px-2 py-0.5 rounded-full text-[11px] border cursor-pointer transition-colors"
+                style={{
+                  backgroundColor:
+                    saveTargetMode === 'dictionary' ? 'var(--accent-soft)' : 'var(--bg-surface)',
+                  borderColor:
+                    saveTargetMode === 'dictionary' ? 'var(--accent)' : 'var(--border-subtle)',
+                  color:
+                    saveTargetMode === 'dictionary' ? 'var(--accent-deep)' : 'var(--ink-secondary)',
+                }}
+              >
+                Dictionary: 「{resolvePageLemmaForGroup(activeGroup)}」
+              </button>
+            </div>
+          )}
+
           <div className="flex items-center gap-1.5">
             <div className="grid grid-cols-4 gap-1 flex-1">
               {VOCAB_STATUS_ORDER.map((statusId) => {

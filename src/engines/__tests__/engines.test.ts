@@ -2,11 +2,13 @@ import { describe, expect, it } from 'vitest'
 import {
   buildReaderStylesheet,
   normalizeChapterDocument,
+  normalizeHangingIndents,
   normalizeVerticalPunctuation,
 } from '@/engines/jpLtrNormalizer'
 import {
   applyAutoFurigana,
   applyGlobalVocabHighlights,
+  buildVocabIndex,
   extractChapterTextIndex,
   extractSurroundingSentence,
   findMarkedVocabForToken,
@@ -57,12 +59,15 @@ describe('JP Vertical-to-Horizontal LTR Normalizer', () => {
     })
     expect(css).toContain('writing-mode: horizontal-tb !important')
     expect(css).toContain('text-combine-upright: none !important')
+    expect(css).toContain('margin-block-end: 0.9em !important')
     expect(css).toContain('ruby.rinneread-known rt')
     expect(css).toContain('::highlight(rinneread-vocab-hover)')
     expect(css).toContain('rgba(181, 101, 114, 0.22)')
-    expect(css).toContain('text-underline-position: under')
+    expect(css).toContain('::highlight(rinneread-vocab-new)')
     expect(css).toContain('ruby.rinneread-vocab-learning')
     expect(css).toContain('ruby rt {')
+    expect(css).not.toContain('text-decoration: underline')
+    expect(css).not.toContain('wavy')
 
     const darkCss = buildReaderStylesheet({
       theme: 'dark',
@@ -75,7 +80,8 @@ describe('JP Vertical-to-Horizontal LTR Normalizer', () => {
     })
     expect(darkCss).toContain('::highlight(rinneread-vocab-hover)')
     expect(darkCss).toContain('rgba(234, 184, 192, 0.28)')
-    expect(darkCss).toContain('text-underline-position: left')
+    expect(darkCss).not.toContain('text-decoration: underline')
+    expect(darkCss).not.toContain('wavy')
 
     const forcedVerticalCss = buildReaderStylesheet({
       theme: 'sepia',
@@ -88,6 +94,96 @@ describe('JP Vertical-to-Horizontal LTR Normalizer', () => {
       paragraphSpacingEm: 0.9,
     })
     expect(forcedVerticalCss).toContain('writing-mode: vertical-rl !important')
+    expect(forcedVerticalCss).toContain('margin-block-end: 0.9em !important')
+  })
+
+  it('adds matching em-based left clearance for negative text-indent speaker names and is idempotent', () => {
+    const iframe = document.createElement('iframe')
+    document.body.appendChild(iframe)
+    try {
+      const doc = iframe.contentDocument!
+      doc.body.style.fontSize = '20px'
+      doc.body.innerHTML = `
+        <p id="speaker" style="margin-left: 0; text-indent: -3em;"><b><ruby>片淵<rt>かたぶち</rt></ruby></b>　はい。</p>
+        <p id="pad-top" style="padding-top: 3em; text-indent: -3em;"><b>栗原</b>　え？</p>
+        <p id="normal" style="text-indent: 1em;">――片淵さんは指さした。</p>
+        <p id="offscreen" style="text-indent: -9999px;">hidden</p>
+      `
+
+      normalizeHangingIndents(doc, true)
+
+      const speaker = doc.getElementById('speaker') as HTMLElement
+      expect(speaker.style.getPropertyValue('padding-left')).toBe('3em')
+      expect(speaker.style.getPropertyPriority('padding-left')).toBe('important')
+      expect(speaker.getAttribute('data-rinneread-hanging-indent')).toBe('1')
+
+      const padTop = doc.getElementById('pad-top') as HTMLElement
+      expect(padTop.style.getPropertyValue('padding-left')).toBe('3em')
+      expect(padTop.style.getPropertyValue('padding-top')).toBe('0px')
+      expect(padTop.getAttribute('data-rinneread-cleared-pt')).toBe('1')
+
+      const normal = doc.getElementById('normal') as HTMLElement
+      expect(normal.style.getPropertyValue('padding-left')).toBe('')
+
+      const offscreen = doc.getElementById('offscreen') as HTMLElement
+      expect(offscreen.style.getPropertyValue('padding-left')).toBe('')
+
+      // Calling a second time must not compound padding-left
+      normalizeHangingIndents(doc, true)
+      expect(speaker.style.getPropertyValue('padding-left')).toBe('3em')
+      expect(padTop.style.getPropertyValue('padding-left')).toBe('3em')
+
+      // Disabling forceLtr restores original inline styles cleanly
+      normalizeHangingIndents(doc, false)
+      expect(speaker.style.getPropertyValue('padding-left')).toBe('')
+      expect(padTop.style.getPropertyValue('padding-top')).toBe('3em')
+      expect(speaker.getAttribute('data-rinneread-hanging-indent')).toBeNull()
+    } finally {
+      iframe.remove()
+    }
+  })
+
+  it('avoids double-indenting cleared wrappers, respects bordered blockquotes, and clears wrapper top space', () => {
+    const iframe = document.createElement('iframe')
+    document.body.appendChild(iframe)
+    try {
+      const doc = iframe.contentDocument!
+      doc.body.style.fontSize = '20px'
+      doc.body.innerHTML = `
+        <div id="already-cleared" style="padding-left: 3em;">
+          <p id="child-ok" style="text-indent: -3em;"><b>筆者</b>　なるほど。</p>
+        </div>
+        <blockquote id="bq" style="margin-left: 1em; border-left: 2px solid #999; padding-left: 1em;">
+          <p id="bq-child" style="text-indent: -3em;"><b>片淵</b>　引用。</p>
+        </blockquote>
+        <div id="vertical-wrap" style="margin-top: 3em;">
+          <p id="wrap-p1" style="text-indent: -3em;"><b>筆者</b>　質問。</p>
+          <p id="wrap-p2" style="text-indent: -3em;"><b>片淵</b>　回答。</p>
+        </div>
+        <ul>
+          <li id="list-item" style="margin-top: 2em; text-indent: -2em;">項目</li>
+        </ul>
+      `
+
+      normalizeHangingIndents(doc, true)
+
+      // Parent already provides 3em left padding -> child needs no extra padding-left
+      expect((doc.getElementById('child-ok') as HTMLElement).style.getPropertyValue('padding-left')).toBe('')
+
+      // Bordered blockquote stops clearance at border (1em inside border -> needs 2em more on child)
+      expect((doc.getElementById('bq-child') as HTMLElement).style.getPropertyValue('padding-left')).toBe('2em')
+
+      // Dedicated vertical-rl dialogue wrapper has its remnant margin-top cleared
+      expect((doc.getElementById('vertical-wrap') as HTMLElement).style.getPropertyValue('margin-top')).toBe('0px')
+      expect((doc.getElementById('wrap-p1') as HTMLElement).style.getPropertyValue('padding-left')).toBe('3em')
+
+      // Non-<p> hanging block clears its own remnant margin-top
+      const li = doc.getElementById('list-item') as HTMLElement
+      expect(li.style.getPropertyValue('padding-left')).toBe('2em')
+      expect(li.style.getPropertyValue('margin-top')).toBe('0px')
+    } finally {
+      iframe.remove()
+    }
   })
 })
 
@@ -133,6 +229,7 @@ describe('Highlight Layer, Sentence Capture & Auto-Furigana', () => {
           status: 'known',
           customNote: '',
           glossSummary: 'coffee',
+          surfaceForms: [],
           encounterCount: 3,
           createdAt: 0,
           updatedAt: 0,
@@ -201,6 +298,7 @@ describe('Highlight Layer, Sentence Capture & Auto-Furigana', () => {
           status: 'known',
           customNote: '',
           glossSummary: 'cherry blossom',
+          surfaceForms: [],
           encounterCount: 5,
           createdAt: 0,
           updatedAt: 0,
@@ -215,6 +313,7 @@ describe('Highlight Layer, Sentence Capture & Auto-Furigana', () => {
           status: 'known',
           customNote: '',
           glossSummary: 'coffee',
+          surfaceForms: [],
           encounterCount: 2,
           createdAt: 0,
           updatedAt: 0,
@@ -263,16 +362,23 @@ describe('Highlight Layer, Sentence Capture & Auto-Furigana', () => {
 })
 
 describe('Marked Vocabulary Hover Hit-Testing', () => {
-  const makeVocab = (lemma: string, status: GlobalVocab['status'], customNote = ''): GlobalVocab => ({
-    id: `v-${lemma}`,
+  const makeVocab = (
+    lemma: string,
+    status: GlobalVocab['status'],
+    customNote = '',
+    overrides: Partial<GlobalVocab> = {}
+  ): GlobalVocab => ({
+    id: `v-${lemma}-${overrides.reading ?? lemma}`,
     lemma,
     reading: lemma,
     status,
     customNote,
     glossSummary: 'gloss',
+    surfaceForms: [],
     encounterCount: 1,
     createdAt: 0,
     updatedAt: 0,
+    ...overrides,
   })
 
   it('filters marked vocabulary consistently for new, learning, annotated, known, and ignored words', () => {
@@ -532,6 +638,83 @@ describe('Marked Vocabulary Hover Hit-Testing', () => {
     const rightPopover = { top: 180, left: 636, bottom: 480, right: 992 }
     expect(isPointInPopoverBridge(631, 220, vAnchor, rightPopover)).toBe(true)
     expect(isPointInPopoverBridge(590, 220, vAnchor, rightPopover)).toBe(false)
+  })
+
+  it('highlights Hiragana, Kanji, and Katakana variants via surfaceForms without false particle matches', () => {
+    const text = '彼女はうなずいた。次も頷いた。白いウサギははしを歩いた。'
+    const tokens: JpToken[] = [
+      { start: 0, end: 2, surface: '彼女', lemma: '彼女', reading: 'かのじょ', pos: '名詞', hasKanji: true },
+      { start: 2, end: 3, surface: 'は', lemma: 'は', reading: 'は', pos: '助詞', hasKanji: false },
+      { start: 3, end: 7, surface: 'うなずい', lemma: 'うなずく', reading: 'うなずい', pos: '動詞', hasKanji: false },
+      { start: 7, end: 8, surface: 'た', lemma: 'た', reading: 'た', pos: '助動詞', hasKanji: false },
+      { start: 11, end: 13, surface: '頷い', lemma: '頷く', reading: 'うなずい', pos: '動詞', hasKanji: true },
+      { start: 13, end: 14, surface: 'た', lemma: 'た', reading: 'た', pos: '助動詞', hasKanji: false },
+      { start: 17, end: 20, surface: 'ウサギ', lemma: 'ウサギ', reading: 'うさぎ', pos: '名詞', hasKanji: false },
+      { start: 20, end: 21, surface: 'は', lemma: 'は', reading: 'は', pos: '助詞', hasKanji: false },
+      { start: 21, end: 23, surface: 'はし', lemma: 'はし', reading: 'はし', pos: '名詞', hasKanji: false },
+    ]
+
+    const vocabIndex = buildVocabIndex([
+      makeVocab('うなずく', 'learning', '', { reading: 'うなずく', surfaceForms: ['頷く'] }),
+      makeVocab('うさぎ', 'new', '', { reading: 'うさぎ', surfaceForms: ['兎'] }),
+      // Kanji-only words whose readings collide with particles/homophones must NOT falsely match kana
+      makeVocab('歯', 'learning', '', { reading: 'は', surfaceForms: [] }),
+      makeVocab('橋', 'learning', '', { reading: 'はし', surfaceForms: [] }),
+    ])
+
+    const spans = resolveMarkedVocabSpans(text, tokens, vocabIndex)
+    expect(spans.map((s) => `${s.surface}:${s.vocab.lemma}@${s.start}-${s.end}`)).toEqual([
+      'うなずい:うなずく@3-7',
+      '頷い:うなずく@11-13',
+      'ウサギ:うさぎ@17-20',
+    ])
+  })
+
+  it('highlights Vibrato-split conjugated Hiragana and Kanji compounds via multi-token matching', () => {
+    const text = 'もったいなかったし、さりげなく気が付いた。'
+    const tokens: JpToken[] = [
+      { start: 0, end: 4, surface: 'もったい', lemma: 'もったい', reading: 'もったい', pos: '名詞', hasKanji: false },
+      { start: 4, end: 7, surface: 'なかっ', lemma: 'ない', reading: 'なかっ', pos: '形容詞', hasKanji: false },
+      { start: 7, end: 8, surface: 'た', lemma: 'た', reading: 'た', pos: '助動詞', hasKanji: false },
+      { start: 8, end: 9, surface: 'し', lemma: 'し', reading: 'し', pos: '助詞', hasKanji: false },
+      { start: 10, end: 13, surface: 'さりげ', lemma: 'さりげ', reading: 'さりげ', pos: '名詞', hasKanji: false },
+      { start: 13, end: 15, surface: 'なく', lemma: 'ない', reading: 'なく', pos: '形容詞', hasKanji: false },
+      { start: 15, end: 16, surface: '気', lemma: '気', reading: 'き', pos: '名詞', hasKanji: true },
+      { start: 16, end: 17, surface: 'が', lemma: 'が', reading: 'が', pos: '助詞', hasKanji: false },
+      { start: 17, end: 19, surface: '付い', lemma: '付く', reading: 'つい', pos: '動詞', hasKanji: true },
+      { start: 19, end: 20, surface: 'た', lemma: 'た', reading: 'た', pos: '助動詞', hasKanji: false },
+    ]
+
+    const vocabIndex = buildVocabIndex([
+      makeVocab('もったいない', 'learning', '', { reading: 'もったいない', surfaceForms: ['勿体無い'] }),
+      makeVocab('さりげない', 'new', '', { reading: 'さりげない', surfaceForms: ['然り気無い'] }),
+      makeVocab('気が付く', 'learning', '', { reading: 'きがつく', surfaceForms: ['気がつく'] }),
+    ])
+
+    const spans = resolveMarkedVocabSpans(text, tokens, vocabIndex)
+    expect(spans.map((s) => `${s.surface}:${s.vocab.lemma}@${s.start}-${s.end}`)).toEqual([
+      'もったいなかっ:もったいない@0-7',
+      'さりげなく:さりげない@10-15',
+      '気が付い:気が付く@15-19',
+    ])
+  })
+
+  it('disambiguates homographs sharing the same lemma by reading without newer entries being overwritten', () => {
+    const text = '人気のない店で人気の珈琲を飲んだ。'
+    const tokens: JpToken[] = [
+      { start: 0, end: 2, surface: '人気', lemma: '人気', reading: 'ひとけ', pos: '名詞', hasKanji: true },
+      { start: 7, end: 9, surface: '人気', lemma: '人気', reading: 'にんき', pos: '名詞', hasKanji: true },
+    ]
+
+    // Ordered updatedAt DESC (newest first), matching SQLite list_vocab
+    const vocabIndex = buildVocabIndex([
+      makeVocab('人気', 'learning', 'sign of people', { reading: 'ひとけ', updatedAt: 200 }),
+      makeVocab('人気', 'known', 'popularity', { reading: 'にんき', updatedAt: 100 }),
+    ])
+
+    const spans = resolveMarkedVocabSpans(text, tokens, vocabIndex)
+    // Only ひとけ (learning) is highlighted; にんき (known) is not
+    expect(spans.map((s) => `${s.vocab.reading}@${s.start}-${s.end}`)).toEqual(['ひとけ@0-2'])
   })
 })
 

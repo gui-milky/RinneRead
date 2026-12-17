@@ -168,11 +168,18 @@ export function VocabManagerView() {
                 >
                   <div className="flex items-start justify-between gap-2">
                     <div>
-                      <div className="flex items-baseline gap-2">
+                      <div className="flex items-baseline gap-2 flex-wrap">
                         <span className="text-lg font-bold">{v.lemma}</span>
-                        <span className="text-xs" style={{ color: 'var(--ink-secondary)' }}>
-                          {v.reading}
-                        </span>
+                        {v.reading && v.reading !== v.lemma && (
+                          <span className="text-xs" style={{ color: 'var(--ink-secondary)' }}>
+                            {v.reading}
+                          </span>
+                        )}
+                        {v.surfaceForms.length > 0 && (
+                          <span className="text-[11px]" style={{ color: 'var(--ink-tertiary)' }}>
+                            ({v.surfaceForms.join('・')})
+                          </span>
+                        )}
                       </div>
                       {v.glossSummary && (
                         <p className="text-xs mt-0.5 line-clamp-1" style={{ color: 'var(--ink-tertiary)' }}>
@@ -191,6 +198,7 @@ export function VocabManagerView() {
                             status: e.target.value as VocabStatus,
                             customNote: v.customNote,
                             glossSummary: v.glossSummary,
+                            surfaceForms: v.surfaceForms,
                           })
                         }
                         className="px-2 py-0.5 rounded-full text-[11px] font-medium border cursor-pointer"

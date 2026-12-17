@@ -1,5 +1,133 @@
 import type { FuriganaMode, GlobalVocab, JpToken, ReadingOverride } from '@/types/models'
 
+export function katakanaToHiragana(input: string): string {
+  let out = ''
+  for (let i = 0; i < input.length; i++) {
+    const code = input.charCodeAt(i)
+    if (code >= 0x30a1 && code <= 0x30f6) {
+      out += String.fromCharCode(code - 0x60)
+    } else {
+      out += input[i]
+    }
+  }
+  return out
+}
+
+export function hasKanji(input: string): boolean {
+  for (let i = 0; i < input.length; i++) {
+    const code = input.charCodeAt(i)
+    if (
+      (code >= 0x4e00 && code <= 0x9fff) ||
+      (code >= 0x3400 && code <= 0x4dbf) ||
+      code === 0x3005 // 々
+    ) {
+      return true
+    }
+  }
+  return false
+}
+
+export interface VocabLookupIndex {
+  byForm: Map<string, GlobalVocab[]>
+  byFormHira: Map<string, GlobalVocab[]>
+  allVocab: GlobalVocab[]
+}
+
+export type VocabLookupSource = VocabLookupIndex | Map<string, GlobalVocab>
+
+function isVocabActive(v: GlobalVocab): boolean {
+  return v.status !== 'known' && v.status !== 'ignored'
+}
+
+/**
+ * Builds a clean multi-form index over Global Vocabulary entries.
+ * - Preserves all homographs sharing the same `lemma` with different `reading`s.
+ * - Indexes `lemma` and explicit `surfaceForms` (plus katakana->hiragana normalized forms
+ *   of those explicit forms only, never blindly matching kanji readings against kana).
+ */
+export function buildVocabIndex(vocabList: readonly GlobalVocab[]): VocabLookupIndex {
+  const byForm = new Map<string, GlobalVocab[]>()
+  const byFormHira = new Map<string, GlobalVocab[]>()
+  const allVocab = [...vocabList]
+
+  const pushUnique = (map: Map<string, GlobalVocab[]>, key: string, v: GlobalVocab) => {
+    if (!key) return
+    const list = map.get(key)
+    if (!list) {
+      map.set(key, [v])
+    } else if (!list.some((item) => item.id === v.id)) {
+      list.push(v)
+    }
+  }
+
+  for (const v of allVocab) {
+    const forms = [v.lemma, ...(v.surfaceForms ?? [])]
+    for (const raw of forms) {
+      const form = raw?.trim()
+      if (!form) continue
+      pushUnique(byForm, form, v)
+      const hira = katakanaToHiragana(form)
+      if (hira !== form) {
+        pushUnique(byFormHira, hira, v)
+      } else {
+        pushUnique(byFormHira, form, v)
+      }
+    }
+  }
+
+  return { byForm, byFormHira, allVocab }
+}
+
+export function ensureVocabIndex(source: VocabLookupSource): VocabLookupIndex {
+  if (source instanceof Map) {
+    return buildVocabIndex(Array.from(source.values()))
+  }
+  return source
+}
+
+function pickBestCandidate(
+  candidates: readonly GlobalVocab[] | undefined,
+  tokenReading?: string,
+  activeOnly = false
+): GlobalVocab | null {
+  if (!candidates || candidates.length === 0) return null
+
+  const normalizedReading = tokenReading ? katakanaToHiragana(tokenReading) : ''
+  const score = (v: GlobalVocab): number => {
+    let s = 0
+    if (normalizedReading && v.reading === normalizedReading) s += 4
+    if (isVocabActive(v)) s += 2
+    return s
+  }
+
+  let best = candidates[0]
+  let bestScore = score(best)
+  for (let i = 1; i < candidates.length; i++) {
+    const curr = candidates[i]
+    const currScore = score(curr)
+    if (currScore > bestScore || (currScore === bestScore && curr.updatedAt > best.updatedAt)) {
+      best = curr
+      bestScore = currScore
+    }
+  }
+  if (activeOnly && !isVocabActive(best)) return null
+  return best
+}
+
+export function lookupVocabForForm(
+  source: VocabLookupSource,
+  form: string,
+  tokenReading?: string,
+  activeOnly = false
+): GlobalVocab | null {
+  if (!form) return null
+  const index = ensureVocabIndex(source)
+  const exact = pickBestCandidate(index.byForm.get(form), tokenReading, activeOnly)
+  if (exact) return exact
+  const hira = katakanaToHiragana(form)
+  return pickBestCandidate(index.byFormHira.get(hira), tokenReading, activeOnly)
+}
+
 export interface TextSegment {
   node: Text
   start: number
@@ -301,11 +429,13 @@ export interface MarkedVocabHit {
 
 export function findMarkedVocabForToken(
   tok: JpToken,
-  vocabByLemma: Map<string, GlobalVocab>
+  vocabSource: VocabLookupSource
 ): GlobalVocab | null {
-  const vocab = vocabByLemma.get(tok.lemma) ?? vocabByLemma.get(tok.surface)
-  if (!vocab || vocab.status === 'known' || vocab.status === 'ignored') return null
-  return vocab
+  const index = ensureVocabIndex(vocabSource)
+  return (
+    lookupVocabForForm(index, tok.lemma, tok.reading, true) ??
+    lookupVocabForForm(index, tok.surface, tok.reading, true)
+  )
 }
 
 export function findMarkedVocabSpanAtOffset(
@@ -330,35 +460,114 @@ export function findMarkedVocabSpanAtOffset(
 
 /**
  * Resolves all marked Global Vocabulary spans across `plainText` in two passes:
- * 1. Token matches (covers conjugated forms via lemmatization).
- * 2. Direct saved-lemma scan (catches author-furigana / rare / Vibrato-split / custom-override words).
+ * 1. Token & contiguous multi-token matches (2..=6 tokens down to 1, supporting conjugated
+ *    single morphemes AND Vibrato-split conjugated compounds like `もったいなかった`,
+ *    `さりげなく`, `おちついて`, `気が付いた`, `勉強した`).
+ * 2. Direct scan across every saved `lemma` and `surfaceForms` (catches author-furigana /
+ *    rare / unsegmented / custom-saved words).
  */
 export function resolveMarkedVocabSpans(
   plainText: string,
   tokens: JpToken[],
-  vocabByLemma: Map<string, GlobalVocab>
+  vocabSource: VocabLookupSource
 ): MarkedVocabSpan[] {
+  const index = ensureVocabIndex(vocabSource)
   const spans: MarkedVocabSpan[] = []
 
-  for (const tok of tokens) {
-    const vocab = findMarkedVocabForToken(tok, vocabByLemma)
-    if (!vocab) continue
-    spans.push({ start: tok.start, end: tok.end, surface: tok.surface, vocab })
+  // Pass 1: Longest contiguous token span (up to 6 tokens) down to single token
+  let i = 0
+  while (i < tokens.length) {
+    const maxSpan = Math.min(6, tokens.length - i)
+    let matched: {
+      spanLen: number
+      start: number
+      end: number
+      surface: string
+      vocab: GlobalVocab
+    } | null = null
+
+    for (let spanLen = maxSpan; spanLen >= 1; spanLen--) {
+      if (spanLen === 1) {
+        const tok = tokens[i]
+        const vocab = findMarkedVocabForToken(tok, index)
+        if (vocab) {
+          matched = {
+            spanLen: 1,
+            start: tok.start,
+            end: tok.end,
+            surface: tok.surface,
+            vocab,
+          }
+        }
+        break
+      }
+
+      let contiguous = true
+      for (let k = i; k < i + spanLen - 1; k++) {
+        if (tokens[k].end !== tokens[k + 1].start) {
+          contiguous = false
+          break
+        }
+      }
+      if (!contiguous) continue
+
+      let prefixSurface = ''
+      let prefixReading = ''
+      for (let k = i; k < i + spanLen - 1; k++) {
+        prefixSurface += tokens[k].surface
+        prefixReading += tokens[k].reading
+      }
+      const lastTok = tokens[i + spanLen - 1]
+      const surfaceJoined = prefixSurface + lastTok.surface
+      const lemmatizedJoined = prefixSurface + lastTok.lemma
+      const readingJoined = prefixReading + lastTok.reading
+
+      const vocab =
+        lookupVocabForForm(index, lemmatizedJoined, readingJoined, true) ??
+        lookupVocabForForm(index, surfaceJoined, readingJoined, true)
+      if (vocab) {
+        matched = {
+          spanLen,
+          start: tokens[i].start,
+          end: lastTok.end,
+          surface: surfaceJoined,
+          vocab,
+        }
+        break
+      }
+    }
+
+    if (matched) {
+      spans.push({
+        start: matched.start,
+        end: matched.end,
+        surface: matched.surface,
+        vocab: matched.vocab,
+      })
+      i += matched.spanLen
+    } else {
+      i += 1
+    }
   }
 
   if (!plainText) {
     return spans.sort((a, b) => a.start - b.start)
   }
 
-  const seenLemmas = new Set<string>()
-  const markedVocabs: GlobalVocab[] = []
-  for (const v of vocabByLemma.values()) {
-    if (v.status === 'known' || v.status === 'ignored') continue
-    if (!v.lemma || seenLemmas.has(v.lemma)) continue
-    seenLemmas.add(v.lemma)
-    markedVocabs.push(v)
+  // Pass 2: Direct scan across every active vocab's lemma and surfaceForms (longest first)
+  const formEntries: Array<{ form: string; vocab: GlobalVocab }> = []
+  const seenForms = new Set<string>()
+  for (const v of index.allVocab) {
+    if (!isVocabActive(v)) continue
+    const candidates = [v.lemma, ...(v.surfaceForms ?? [])]
+    for (const raw of candidates) {
+      const form = raw?.trim()
+      if (!form || seenForms.has(form)) continue
+      seenForms.add(form)
+      formEntries.push({ form, vocab: v })
+    }
   }
-  markedVocabs.sort((a, b) => b.lemma.length - a.lemma.length)
+  formEntries.sort((a, b) => b.form.length - a.form.length)
 
   const isStrictlyInsideLongerToken = (start: number, end: number): boolean => {
     const tok = findTokenAtOffset(tokens, start)
@@ -367,22 +576,30 @@ export function resolveMarkedVocabSpans(
     )
   }
 
-  for (const vocab of markedVocabs) {
-    const lemma = vocab.lemma
-    let pos = 0
-    while (pos <= plainText.length - lemma.length) {
-      const idx = plainText.indexOf(lemma, pos)
-      if (idx === -1) break
-      const end = idx + lemma.length
+  const isExactTokenResolvedInactive = (start: number, end: number): boolean => {
+    const tok = findTokenAtOffset(tokens, start)
+    if (!tok || tok.start !== start || tok.end !== end) return false
+    const resolved =
+      lookupVocabForForm(index, tok.lemma, tok.reading, false) ??
+      lookupVocabForForm(index, tok.surface, tok.reading, false)
+    return Boolean(resolved && !isVocabActive(resolved))
+  }
 
-      if (isStrictlyInsideLongerToken(idx, end)) {
+  for (const { form, vocab } of formEntries) {
+    let pos = 0
+    while (pos <= plainText.length - form.length) {
+      const idx = plainText.indexOf(form, pos)
+      if (idx === -1) break
+      const end = idx + form.length
+
+      if (isStrictlyInsideLongerToken(idx, end) || isExactTokenResolvedInactive(idx, end)) {
         pos = idx + 1
         continue
       }
 
       let blocked = false
       for (const s of spans) {
-        if (s.start < end && s.end > idx && s.end - s.start >= lemma.length) {
+        if (s.start < end && s.end > idx && s.end - s.start >= form.length) {
           blocked = true
           break
         }
@@ -392,14 +609,14 @@ export function resolveMarkedVocabSpans(
         continue
       }
 
-      for (let i = spans.length - 1; i >= 0; i--) {
-        const s = spans[i]
+      for (let k = spans.length - 1; k >= 0; k--) {
+        const s = spans[k]
         if (s.start < end && s.end > idx) {
-          spans.splice(i, 1)
+          spans.splice(k, 1)
         }
       }
 
-      spans.push({ start: idx, end, surface: lemma, vocab })
+      spans.push({ start: idx, end, surface: form, vocab })
       pos = end
     }
   }
@@ -624,9 +841,10 @@ export function applyGlobalVocabHighlights(
   doc: Document,
   segments: TextSegment[],
   markedSpans: MarkedVocabSpan[],
-  vocabByLemma: Map<string, GlobalVocab>,
+  vocabSource: VocabLookupSource,
   furiganaMode: FuriganaMode
 ): void {
+  const vocabIndex = ensureVocabIndex(vocabSource)
   const win = doc.defaultView as (Window & {
     CSS?: { highlights?: Map<string, unknown> }
     Highlight?: new (...ranges: AbstractRange[]) => unknown
@@ -637,9 +855,13 @@ export function applyGlobalVocabHighlights(
   const rubies = doc.body?.querySelectorAll('ruby') ?? []
   for (const ruby of rubies) {
     const clone = ruby.cloneNode(true) as HTMLElement
+    const rtText = Array.from(clone.querySelectorAll('rt'))
+      .map((el) => el.textContent ?? '')
+      .join('')
+      .trim()
     clone.querySelectorAll('rt, rp').forEach((el) => el.remove())
     const base = (clone.textContent ?? '').trim()
-    const entry = vocabByLemma.get(base)
+    const entry = lookupVocabForForm(vocabIndex, base, rtText || undefined, false)
     if (furiganaMode === 'hide_known' && entry?.status === 'known') {
       ruby.classList.add('rinneread-known')
     } else {
@@ -723,10 +945,11 @@ export function applyAutoFurigana(
   doc: Document,
   tokens: JpToken[],
   enabled: boolean,
-  vocabByLemma: Map<string, GlobalVocab>,
+  vocabSource: VocabLookupSource,
   furiganaMode: FuriganaMode,
   readingOverrides: readonly ReadingOverride[] = []
 ): void {
+  const vocabIndex = ensureVocabIndex(vocabSource)
   // Always unwrap any previous auto-injected ruby first (idempotent)
   const existing = doc.body?.querySelectorAll('ruby[data-rinneread-auto="1"]') ?? []
   for (const ruby of existing) {
@@ -799,7 +1022,7 @@ export function applyAutoFurigana(
           )
           if (overlapsOverride) break
 
-          const vocab = vocabByLemma.get(tok.lemma)
+          const vocab = lookupVocabForForm(vocabIndex, tok.lemma, tok.reading, false)
           list.push({
             localStart,
             localEnd,

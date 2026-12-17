@@ -22,11 +22,13 @@ export function SettingsView() {
     accentColor,
     setAccentColor,
     fontFamily,
-    setFontFamily,
     fontSizePx,
-    setFontSizePx,
     lineHeight,
-    setLineHeight,
+    paragraphSpacingEm,
+    marginTopPx,
+    marginBottomPx,
+    marginHorizontalPx,
+    updatePreferences,
     hoverLookupEnabled,
     setHoverLookupEnabled,
   } = usePreferences()
@@ -128,7 +130,7 @@ export function SettingsView() {
               }}
             >
               <div className="space-y-1">
-                <h2 className="text-base font-semibold">Themes</h2>
+                <h2 className="text-base font-semibold">Theme</h2>
                 <p className="text-xs" style={{ color: 'var(--ink-tertiary)' }}>
                   Choose the surface palette across library, notes, and reading canvas.
                 </p>
@@ -240,7 +242,7 @@ export function SettingsView() {
               </div>
             </section>
 
-            {/* Default Japanese Typography */}
+            {/* Typography */}
             <section
               className="rounded-ui-card p-card border space-y-section"
               style={{
@@ -250,7 +252,7 @@ export function SettingsView() {
             >
               <div className="space-y-1">
                 <h2 className="text-base font-semibold">
-                  Default Japanese Typography
+                  Typography
                 </h2>
                 <p className="text-xs" style={{ color: 'var(--ink-tertiary)' }}>
                   Applied when opening books in the reader.
@@ -260,13 +262,16 @@ export function SettingsView() {
               <TypographyControls
                 idPrefix="settings"
                 layout="grid"
-                fontLabel="Serif Font"
-                fontFamily={fontFamily}
-                onFontFamilyChange={setFontFamily}
-                fontSizePx={fontSizePx}
-                onFontSizePxChange={setFontSizePx}
-                lineHeight={lineHeight}
-                onLineHeightChange={setLineHeight}
+                values={{
+                  fontFamily,
+                  fontSizePx,
+                  lineHeight,
+                  paragraphSpacingEm,
+                  marginTopPx,
+                  marginBottomPx,
+                  marginHorizontalPx,
+                }}
+                onChange={updatePreferences}
               />
 
               <div
@@ -279,7 +284,12 @@ export function SettingsView() {
                   lineHeight,
                 }}
               >
-                四月の静かな午後、古い<ruby>木造<rt>もくぞう</rt></ruby>の古書店の窓を開けると、優しい春の風がそっと吹き込んだ。
+                <p style={{ margin: 0, marginBottom: `${paragraphSpacingEm}em` }}>
+                  四月の静かな午後、古い<ruby>木造<rt>もくぞう</rt></ruby>の古書店の窓を開けると、優しい春の風がそっと吹き込んだ。
+                </p>
+                <p style={{ margin: 0 }}>
+                  紙の匂いに包まれながら、ページをめくる指先だけがゆっくりと時を刻んでいた。
+                </p>
               </div>
             </section>
           </div>

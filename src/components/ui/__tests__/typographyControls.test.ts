@@ -1,11 +1,18 @@
 import { describe, expect, it } from 'vitest'
 import {
+  FONT_FIELD_LABEL,
+  NUMERIC_TYPOGRAPHY_FIELDS,
   clampInteger,
   intToLineHeight,
+  intToParagraphSpacing,
+  intToRatio,
   lineHeightToInt,
+  paragraphSpacingToInt,
+  ratioToInt,
   sanitizeIntegerDraft,
   stepInteger,
 } from '@/components/ui/TypographyControls'
+import { DEFAULT_APP_PREFERENCES, TYPOGRAPHY_LIMITS } from '@/theme/appearance'
 
 describe('TypographyControls integer helpers', () => {
   it('strips non-digit characters so keyboard input remains strictly integer-only', () => {
@@ -35,5 +42,52 @@ describe('TypographyControls integer helpers', () => {
     expect(intToLineHeight(260)).toBe(2.6)
     expect(intToLineHeight(999)).toBe(2.6)
     expect(intToLineHeight(100)).toBe(1.6)
+  })
+
+  it('drives Font Size, Line Height, Paragraph Spacing, and Margins from one shared field config', () => {
+    expect(FONT_FIELD_LABEL).toBe('Font')
+    expect(NUMERIC_TYPOGRAPHY_FIELDS.map((f) => f.key)).toEqual([
+      'fontSizePx',
+      'lineHeight',
+      'paragraphSpacingEm',
+      'marginTopPx',
+      'marginBottomPx',
+      'marginHorizontalPx',
+    ])
+
+    expect(DEFAULT_APP_PREFERENCES.paragraphSpacingEm).toBe(0.85)
+    expect(DEFAULT_APP_PREFERENCES.marginTopPx).toBe(44)
+    expect(DEFAULT_APP_PREFERENCES.marginBottomPx).toBe(44)
+    expect(DEFAULT_APP_PREFERENCES.marginHorizontalPx).toBe(44)
+
+    expect(paragraphSpacingToInt(0.85)).toBe(85)
+    expect(intToParagraphSpacing(85)).toBe(0.85)
+    expect(intToParagraphSpacing(250)).toBe(2.0)
+    expect(intToParagraphSpacing(-20)).toBe(0)
+    expect(ratioToInt(1.25, 0, 200)).toBe(125)
+    expect(intToRatio(125, 0, 200)).toBe(1.25)
+
+    expect(
+      stepInteger(
+        44,
+        TYPOGRAPHY_LIMITS.marginTopPx.step,
+        TYPOGRAPHY_LIMITS.marginTopPx.min,
+        TYPOGRAPHY_LIMITS.marginTopPx.max
+      )
+    ).toBe(48)
+    expect(
+      clampInteger(
+        999,
+        TYPOGRAPHY_LIMITS.marginHorizontalPx.min,
+        TYPOGRAPHY_LIMITS.marginHorizontalPx.max
+      )
+    ).toBe(240)
+    expect(
+      clampInteger(
+        -12,
+        TYPOGRAPHY_LIMITS.marginBottomPx.min,
+        TYPOGRAPHY_LIMITS.marginBottomPx.max
+      )
+    ).toBe(0)
   })
 })

@@ -1,5 +1,6 @@
 import { invoke } from '@tauri-apps/api/core'
 import { open } from '@tauri-apps/plugin-dialog'
+import { uint8ArrayToBase64 } from '@/engines/imageViewer'
 import { DEFAULT_APP_PREFERENCES } from '@/theme/appearance'
 import type {
   AppPreferences,
@@ -253,5 +254,27 @@ export const backend = {
       return true
     }
     return invoke<boolean>('export_text_file', { defaultName, extension, content })
+  },
+
+  async saveBinaryFile(
+    defaultName: string,
+    extension: string,
+    bytes: Uint8Array,
+    mimeType = 'application/octet-stream'
+  ): Promise<boolean> {
+    if (!isTauriRuntime()) {
+      const copy = new ArrayBuffer(bytes.byteLength)
+      new Uint8Array(copy).set(bytes)
+      const blob = new Blob([copy], { type: mimeType })
+      const url = URL.createObjectURL(blob)
+      const a = document.createElement('a')
+      a.href = url
+      a.download = defaultName
+      a.click()
+      URL.revokeObjectURL(url)
+      return true
+    }
+    const dataBase64 = uint8ArrayToBase64(bytes)
+    return invoke<boolean>('export_binary_file', { defaultName, extension, dataBase64 })
   },
 }

@@ -29,11 +29,17 @@ import { useDictionaryLookup } from '@/hooks/useDictionaryLookup'
 import { useReadingOverrides } from '@/hooks/useReadingOverrides'
 import { useBookmarks } from '@/hooks/useBookmarks'
 import { useBookReaderSession } from '@/hooks/useBookReaderSession'
-import { backend } from '@/services/backend'
-import { buildReaderStylesheet, normalizeChapterDocument } from '@/engines/jpLtrNormalizer'
+import { listen, type UnlistenFn } from '@tauri-apps/api/event'
+import { backend, isTauriRuntime } from '@/services/backend'
+import {
+  buildReaderStylesheet,
+  normalizeChapterDocument,
+  normalizeHangingIndents,
+} from '@/engines/jpLtrNormalizer'
 import {
   applyAutoFurigana,
   applyGlobalVocabHighlights,
+  buildVocabIndex,
   cleanRangeText,
   domPointToOffset,
   extractChapterTextIndex,
@@ -41,6 +47,7 @@ import {
   findMarkedVocabHitAtPoint,
   findTokenAtOffset,
   isPointInPopoverBridge,
+  lookupVocabForForm,
   offsetsToRange,
   resolveMarkedVocabSpans,
   setHoveredVocabHighlight,
@@ -64,17 +71,23 @@ import {
   findBookmarksOnPage,
 } from '@/engines/bookmarks'
 import { sanitizeEpubLabel, sanitizeTocItems } from '@/engines/epubLabel'
+import {
+  DRAG_THRESHOLD_PX,
+  markInspectableImages,
+  resolveInspectableImage,
+  type InspectedImage,
+} from '@/engines/imageViewer'
 import { createWheelPaginator } from '@/engines/wheelPaginator'
 import { DictionaryPopover } from '@/components/dictionary/DictionaryPopover'
 import { TypographyControls } from '@/components/ui/TypographyControls'
 import { BookmarkPopover } from './BookmarkPopover'
 import { BookmarksPanel } from './BookmarksPanel'
+import { ImageLightbox } from './ImageLightbox'
 import { SelectionToolbar } from './SelectionToolbar'
 import { NOTE_COLORS, THEME_LIST } from '@/theme/appearance'
 import type {
   ActiveSelection,
   FuriganaMode,
-  GlobalVocab,
   JpToken,
   NoteColor,
   TocItem,
@@ -161,6 +174,7 @@ export function ReaderStudio() {
 
   const [activeRightDrawer, setActiveRightDrawer] = useState<'none' | 'menu' | 'search'>('none')
   const [activeSelection, setActiveSelection] = useState<ActiveSelection | null>(null)
+  const [inspectedImage, setInspectedImage] = useState<InspectedImage | null>(null)
   const { dictLookup, dictLoading, dictPopoverAnchor, lookupWord, closeDictPopover } =
     useDictionaryLookup()
 
@@ -183,9 +197,7 @@ export function ReaderStudio() {
     setBookWritingMode,
     setBookFuriganaMode,
     setBookAutoFurigana,
-    setBookFontFamily,
-    setBookFontSizePx,
-    setBookLineHeight,
+    updateBookAppearance,
     setBookFlow,
     resetBookAppearance,
   } = session
@@ -212,13 +224,8 @@ export function ReaderStudio() {
     [notes, activeBookHash]
   )
 
-  const vocabByLemma = useMemo(() => {
-    const map = new Map<string, GlobalVocab>()
-    for (const v of vocabList) {
-      map.set(v.lemma, v)
-    }
-    return map
-  }, [vocabList])
+  const vocabIndex = useMemo(() => buildVocabIndex(vocabList), [vocabList])
+  const [lookupFromSelection, setLookupFromSelection] = useState(false)
 
   const viewRef = useRef<FoliateViewElement | null>(null)
   const canvasRef = useRef<HTMLDivElement | null>(null)
@@ -270,8 +277,10 @@ export function ReaderStudio() {
   // Keep latest refs accessible inside iframe DOM listeners
   const activeSelectionRef = useRef(activeSelection)
   activeSelectionRef.current = activeSelection
-  const vocabMapRef = useRef(vocabByLemma)
-  vocabMapRef.current = vocabByLemma
+  const inspectedImageRef = useRef(inspectedImage)
+  inspectedImageRef.current = inspectedImage
+  const vocabIndexRef = useRef(vocabIndex)
+  vocabIndexRef.current = vocabIndex
   const hoverEnabledRef = useRef(hoverLookupEnabled)
   hoverEnabledRef.current = hoverLookupEnabled
   const activeBookRef = useRef(activeBook)
@@ -387,8 +396,28 @@ export function ReaderStudio() {
     ]
   )
 
+  const openInspectedImage = useCallback((next: InspectedImage) => {
+    setInspectedImage((prev) => {
+      if (prev?.isObjectUrlOwned && prev.src !== next.src) {
+        URL.revokeObjectURL(prev.src)
+      }
+      return next
+    })
+  }, [])
+
+  const closeInspectedImage = useCallback(() => {
+    setInspectedImage((prev) => {
+      if (prev?.isObjectUrlOwned) {
+        URL.revokeObjectURL(prev.src)
+      }
+      return null
+    })
+  }, [])
+
   const onEscapeDismiss = useEffectEvent(() => {
-    if (bookmarkPopoverOpen) {
+    if (inspectedImageRef.current) {
+      closeInspectedImage()
+    } else if (bookmarkPopoverOpen) {
       setBookmarkPopoverOpen(false)
     } else if (dictPopoverAnchor) {
       closeAllDictionary(true)
@@ -401,6 +430,7 @@ export function ReaderStudio() {
   })
 
   const onReaderKeyDown = useEffectEvent((e: KeyboardEvent) => {
+    if (inspectedImageRef.current) return
     if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === 'f') {
       e.preventDefault()
       setBookmarkPopoverOpen(false)
@@ -440,6 +470,7 @@ export function ReaderStudio() {
   })
 
   const onReaderWheel = useEffectEvent((e: WheelEvent, fromIframe: boolean) => {
+    if (inspectedImageRef.current) return
     if (flowRef.current !== 'paginated') return
     if (e.ctrlKey || e.metaKey) return
 
@@ -508,14 +539,17 @@ export function ReaderStudio() {
       lineHeight: app.lineHeight,
       fontFamily: app.fontFamily,
       furiganaMode: app.furiganaMode,
-      paragraphSpacingEm: 0.85,
+      paragraphSpacingEm: app.paragraphSpacingEm,
     })
     view.renderer.setStyles?.(css)
     if (!view.isFixedLayout) {
       view.renderer.setAttribute('flow', app.flow)
       view.renderer.setAttribute('max-inline-size', '780px')
       view.renderer.setAttribute('gap', '6%')
-      view.renderer.setAttribute('margin', '44px')
+      view.renderer.setAttribute('margin', `${Math.max(app.marginTopPx, app.marginBottomPx)}px`)
+      view.renderer.setAttribute('margin-top', `${app.marginTopPx}px`)
+      view.renderer.setAttribute('margin-bottom', `${app.marginBottomPx}px`)
+      view.renderer.setAttribute('margin-horizontal', `${app.marginHorizontalPx}px`)
     }
   }, [])
 
@@ -524,24 +558,26 @@ export function ReaderStudio() {
     applyStylesToRenderer()
     const book = activeBookRef.current
     if (!book) return
+    const forceLtr = Boolean(appearanceRef.current?.forceLtr)
     for (const ch of loadedChaptersRef.current.values()) {
+      normalizeHangingIndents(ch.doc, forceLtr)
       applyAutoFurigana(
         ch.doc,
         ch.tokens,
         book.autoFurigana,
-        vocabByLemma,
+        vocabIndex,
         book.furiganaMode,
         readingOverridesRef.current
       )
       const freshIndex = extractChapterTextIndex(ch.doc)
       ch.plainText = freshIndex.plainText
       ch.segments = freshIndex.segments
-      ch.markedSpans = resolveMarkedVocabSpans(ch.plainText, ch.tokens, vocabByLemma)
-      applyGlobalVocabHighlights(ch.doc, ch.segments, ch.markedSpans, vocabByLemma, book.furiganaMode)
+      ch.markedSpans = resolveMarkedVocabSpans(ch.plainText, ch.tokens, vocabIndex)
+      applyGlobalVocabHighlights(ch.doc, ch.segments, ch.markedSpans, vocabIndex, book.furiganaMode)
     }
     if (hoveredDocRef.current && activeVocabHoverLemmaRef.current) {
-      const updated = vocabByLemma.get(activeVocabHoverLemmaRef.current)
-      if (!updated || updated.status === 'known' || updated.status === 'ignored') {
+      const updated = lookupVocabForForm(vocabIndex, activeVocabHoverLemmaRef.current, undefined, true)
+      if (!updated) {
         clearVocabHoverHighlight()
         setMarkedVocabCursor(null, false)
       }
@@ -554,13 +590,68 @@ export function ReaderStudio() {
     appearance?.fontFamily,
     appearance?.fontSizePx,
     appearance?.lineHeight,
+    appearance?.paragraphSpacingEm,
+    appearance?.marginTopPx,
+    appearance?.marginBottomPx,
+    appearance?.marginHorizontalPx,
     appearance?.flow,
     appearance?.forceLtr,
     appearance?.forceVertical,
     appearance?.furiganaMode,
     appearance?.autoFurigana,
-    vocabByLemma,
+    vocabIndex,
   ])
+
+  // Re-tokenize already-loaded chapters if bundled Vibrato finishes loading after cold start
+  useEffect(() => {
+    if (!isTauriRuntime()) return
+    let disposed = false
+    let unlisten: UnlistenFn | null = null
+
+    listen('nlp-ready', async () => {
+      const book = activeBookRef.current
+      if (!book || disposed) return
+      for (const ch of loadedChaptersRef.current.values()) {
+        const idx = extractChapterTextIndex(ch.doc)
+        if (!idx.plainText.trim()) continue
+        const tokens = await backend.tokenizeText(book.bookHash, idx.plainText)
+        if (disposed) return
+        ch.tokens = tokens
+        applyAutoFurigana(
+          ch.doc,
+          tokens,
+          book.autoFurigana,
+          vocabIndexRef.current,
+          book.furiganaMode,
+          readingOverridesRef.current
+        )
+        const fresh = extractChapterTextIndex(ch.doc)
+        ch.plainText = fresh.plainText
+        ch.segments = fresh.segments
+        ch.markedSpans = resolveMarkedVocabSpans(ch.plainText, tokens, vocabIndexRef.current)
+        applyGlobalVocabHighlights(
+          ch.doc,
+          ch.segments,
+          ch.markedSpans,
+          vocabIndexRef.current,
+          book.furiganaMode
+        )
+      }
+    })
+      .then((fn) => {
+        if (disposed) {
+          fn()
+        } else {
+          unlisten = fn
+        }
+      })
+      .catch(() => {})
+
+    return () => {
+      disposed = true
+      if (unlisten) unlisten()
+    }
+  }, [])
 
   // Apply pinned Name Readings immediately and re-tokenize active chapters when overrides change
   useEffect(() => {
@@ -574,19 +665,19 @@ export function ReaderStudio() {
         ch.doc,
         ch.tokens,
         book.autoFurigana,
-        vocabMapRef.current,
+        vocabIndexRef.current,
         book.furiganaMode,
         readingOverrides
       )
       const fresh = extractChapterTextIndex(ch.doc)
       ch.plainText = fresh.plainText
       ch.segments = fresh.segments
-      ch.markedSpans = resolveMarkedVocabSpans(ch.plainText, ch.tokens, vocabMapRef.current)
+      ch.markedSpans = resolveMarkedVocabSpans(ch.plainText, ch.tokens, vocabIndexRef.current)
       applyGlobalVocabHighlights(
         ch.doc,
         ch.segments,
         ch.markedSpans,
-        vocabMapRef.current,
+        vocabIndexRef.current,
         book.furiganaMode
       )
     }
@@ -602,19 +693,19 @@ export function ReaderStudio() {
           ch.doc,
           tokens,
           book.autoFurigana,
-          vocabMapRef.current,
+          vocabIndexRef.current,
           book.furiganaMode,
           readingOverrides
         )
         const fresh = extractChapterTextIndex(ch.doc)
         ch.plainText = fresh.plainText
         ch.segments = fresh.segments
-        ch.markedSpans = resolveMarkedVocabSpans(ch.plainText, tokens, vocabMapRef.current)
+        ch.markedSpans = resolveMarkedVocabSpans(ch.plainText, tokens, vocabIndexRef.current)
         applyGlobalVocabHighlights(
           ch.doc,
           ch.segments,
           ch.markedSpans,
-          vocabMapRef.current,
+          vocabIndexRef.current,
           book.furiganaMode
         )
       }
@@ -666,20 +757,31 @@ export function ReaderStudio() {
       if (!book || disposed) return
 
       normalizeChapterDocument(doc, Boolean(appearanceRef.current?.forceLtr))
+      // Phase 1: mark using intrinsic size while Foliate's chapter iframe is still display:none
+      markInspectableImages(doc, { allowHiddenRect: true })
+      // Phase 2: refine once Foliate switches iframe to display:block and runs setImageSize()
+      window.requestAnimationFrame(() => {
+        if (disposed) return
+        const frameEl = doc.defaultView?.frameElement as HTMLElement | null
+        if (!frameEl || frameEl.style.display !== 'none') {
+          normalizeHangingIndents(doc, Boolean(appearanceRef.current?.forceLtr))
+          markInspectableImages(doc, { allowHiddenRect: false })
+        }
+      })
 
       // Apply pinned Name Readings immediately on chapter load (independent of Auto-Furigana)
       applyAutoFurigana(
         doc,
         [],
         false,
-        vocabMapRef.current,
+        vocabIndexRef.current,
         book.furiganaMode,
         readingOverridesRef.current
       )
 
       // Tokenize chapter in Rust for Global Vocab highlights, Auto-Furigana, and Shift+Hover lookup
       const textIdx = extractChapterTextIndex(doc)
-      const initialSpans = resolveMarkedVocabSpans(textIdx.plainText, [], vocabMapRef.current)
+      const initialSpans = resolveMarkedVocabSpans(textIdx.plainText, [], vocabIndexRef.current)
       const chapterMeta: LoadedChapterMeta = {
         doc,
         index,
@@ -693,7 +795,7 @@ export function ReaderStudio() {
         doc,
         chapterMeta.segments,
         chapterMeta.markedSpans,
-        vocabMapRef.current,
+        vocabIndexRef.current,
         book.furiganaMode
       )
 
@@ -708,7 +810,7 @@ export function ReaderStudio() {
               doc,
               tokens,
               latestBook.autoFurigana,
-              vocabMapRef.current,
+              vocabIndexRef.current,
               latestBook.furiganaMode,
               readingOverridesRef.current
             )
@@ -718,13 +820,13 @@ export function ReaderStudio() {
             chapterMeta.markedSpans = resolveMarkedVocabSpans(
               chapterMeta.plainText,
               tokens,
-              vocabMapRef.current
+              vocabIndexRef.current
             )
             applyGlobalVocabHighlights(
               doc,
               chapterMeta.segments,
               chapterMeta.markedSpans,
-              vocabMapRef.current,
+              vocabIndexRef.current,
               latestBook.furiganaMode
             )
           })
@@ -732,7 +834,9 @@ export function ReaderStudio() {
       }
 
       // Clear hover popover immediately on mousedown so drag-selection is unimpeded
-      doc.addEventListener('mousedown', () => {
+      let lastMouseDown: { x: number; y: number } | null = null
+      doc.addEventListener('mousedown', (ev: MouseEvent) => {
+        lastMouseDown = { x: ev.clientX, y: ev.clientY }
         setBookmarkPopoverOpen(false)
         setMarkedVocabCursor(null, false)
         window.clearTimeout(vocabHoverOpenTimerRef.current)
@@ -741,6 +845,37 @@ export function ReaderStudio() {
         if (popoverModeRef.current === 'vocab-hover') {
           closeVocabHoverNow(false)
         }
+      })
+
+      // Single-click inspectable illustrations (cross-realm safe for iframe DOM nodes)
+      doc.addEventListener('click', (ev: MouseEvent) => {
+        if (
+          ev.defaultPrevented ||
+          ev.button !== 0 ||
+          ev.shiftKey ||
+          ev.ctrlKey ||
+          ev.metaKey ||
+          ev.altKey
+        ) {
+          return
+        }
+        if (
+          lastMouseDown &&
+          Math.hypot(ev.clientX - lastMouseDown.x, ev.clientY - lastMouseDown.y) >= DRAG_THRESHOLD_PX
+        ) {
+          return
+        }
+        const sel = doc.defaultView?.getSelection()
+        if (sel && !sel.isCollapsed) return
+
+        const resolved = resolveInspectableImage(ev.target, activeBookRef.current?.title)
+        if (!resolved) return
+
+        ev.preventDefault()
+        setBookmarkPopoverOpen(false)
+        setActiveSelection(null)
+        closeAllDictionary(false)
+        openInspectedImage(resolved)
       })
 
       // Bridge the pointer gap from iframe text onto floating DictionaryPopover
@@ -800,6 +935,7 @@ export function ReaderStudio() {
           activeVocabHoverKeyRef.current = ''
           activeVocabHoverLemmaRef.current = ''
           popoverModeRef.current = 'pinned'
+          setLookupFromSelection(true)
           lookupWord(selectedText, rect)
         } else {
           closeAllDictionary(false)
@@ -828,12 +964,13 @@ export function ReaderStudio() {
 
           const tok = findTokenAtOffset(chapterMeta.tokens, offset)
           const textNode = caretRange.startContainer as Text
-          const nodeText = textNode.nodeValue ?? ''
-          const query = tok
-            ? tok.surface
-            : nodeText.slice(caretRange.startOffset, caretRange.startOffset + 12)
-          if (!query.trim() || query === lastHoverTokenRef.current) return
-          lastHoverTokenRef.current = query
+          const scanStart = tok ? tok.start : offset
+          const rawWindow = chapterMeta.plainText.slice(scanStart, scanStart + 16)
+          const clauseSlice = rawWindow.split(/[。！？!?「」『』（）()\r\n\t 　、，,]/)[0] ?? ''
+          const query = clauseSlice.trim() || tok?.surface || ''
+          const hoverKey = `${index}:${scanStart}:${query}`
+          if (!query || hoverKey === lastHoverTokenRef.current) return
+          lastHoverTokenRef.current = hoverKey
 
           let hoverRange: Range | null = null
           if (tok) {
@@ -864,6 +1001,7 @@ export function ReaderStudio() {
           }
 
           popoverModeRef.current = 'pinned'
+          setLookupFromSelection(false)
           lookupWord(query, rect)
           return
         }
@@ -972,6 +1110,7 @@ export function ReaderStudio() {
           activeVocabHoverLemmaRef.current = hit.vocab.lemma
           activeVocabAnchorRectRef.current = rect
           popoverModeRef.current = 'vocab-hover'
+          setLookupFromSelection(false)
           lookupWord(hit.vocab.lemma, rect)
         }
 
@@ -1006,8 +1145,17 @@ export function ReaderStudio() {
       currentPageRangeRef.current = detail.range ?? null
       setBookmarkPopoverOpen(false)
       setActiveSelection(null)
+      closeInspectedImage()
       closeAllDictionary(false)
       dismissedVocabHoverKeyRef.current = ''
+
+      for (const content of view.renderer?.getContents() ?? []) {
+        const frameEl = content.doc?.defaultView?.frameElement as HTMLElement | null
+        if (content.doc && (!frameEl || frameEl.style.display !== 'none')) {
+          normalizeHangingIndents(content.doc, Boolean(appearanceRef.current?.forceLtr))
+          markInspectableImages(content.doc, { allowHiddenRect: false })
+        }
+      }
 
       if (detail.cfi && activeBookRef.current) {
         handleRelocate({
@@ -1102,6 +1250,7 @@ export function ReaderStudio() {
       bookmarkFlashCleanupRef.current?.()
       bookmarkFlashCleanupRef.current = null
       currentPageRangeRef.current = null
+      closeInspectedImage()
       flushProgress()
       clearVocabHoverTimers()
       clearVocabHoverHighlight()
@@ -1172,8 +1321,9 @@ export function ReaderStudio() {
     currentPageRangeRef.current = null
     bookmarkFlashCleanupRef.current?.()
     bookmarkFlashCleanupRef.current = null
+    closeInspectedImage()
     setBookmarkPopoverOpen(false)
-  }, [activeBook?.bookHash, cancelInFlightSearch])
+  }, [activeBook?.bookHash, cancelInFlightSearch, closeInspectedImage])
 
   // Focus search input when opening the Search sidebar
   useEffect(() => {
@@ -1668,6 +1818,7 @@ export function ReaderStudio() {
                 activeVocabHoverKeyRef.current = ''
                 activeVocabHoverLemmaRef.current = ''
                 popoverModeRef.current = 'pinned'
+                setLookupFromSelection(true)
                 lookupWord(txt, activeSelection.rect)
               }}
               onOpenNote={() => {
@@ -1700,6 +1851,7 @@ export function ReaderStudio() {
               containerRef={popoverRef}
               lookup={dictLookup}
               loading={dictLoading}
+              isExplicitSelection={lookupFromSelection}
               position={floatingLayout.popover}
               onMouseEnter={() => {
                 pointerInPopoverRef.current = true
@@ -1723,7 +1875,10 @@ export function ReaderStudio() {
                   }
                 }, 0)
               }}
-              onLookup={lookupWord}
+              onLookup={(q) => {
+                setLookupFromSelection(true)
+                lookupWord(q)
+              }}
               onClose={() => closeAllDictionary(true)}
             />
           )}
@@ -1883,9 +2038,9 @@ export function ReaderStudio() {
                       </div>
                     </div>
 
-                    {/* Book Theme */}
+                    {/* Theme */}
                     <div className="space-y-field">
-                      <span className="font-semibold block">Book Theme</span>
+                      <span className="font-semibold block">Theme</span>
                       <div className="grid grid-cols-3 gap-1.5">
                         {THEME_LIST.map((t) => {
                           const active = appearance.theme === t.id
@@ -1988,12 +2143,8 @@ export function ReaderStudio() {
                     <TypographyControls
                       idPrefix="reader"
                       layout="sidebar"
-                      fontFamily={appearance.fontFamily}
-                      onFontFamilyChange={setBookFontFamily}
-                      fontSizePx={appearance.fontSizePx}
-                      onFontSizePxChange={setBookFontSizePx}
-                      lineHeight={appearance.lineHeight}
-                      onLineHeightChange={setBookLineHeight}
+                      values={appearance}
+                      onChange={updateBookAppearance}
                     />
 
                     {hasAppearanceOverrides && (
@@ -2344,6 +2495,8 @@ export function ReaderStudio() {
           </button>
         </footer>
       </section>
+
+      <ImageLightbox image={inspectedImage} onClose={closeInspectedImage} />
     </div>
   )
 }

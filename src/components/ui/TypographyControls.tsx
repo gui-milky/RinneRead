@@ -20,21 +20,43 @@ export function stepInteger(current: number, delta: number, min: number, max: nu
   return clampInteger(current + delta, min, max)
 }
 
+export function ratioToInt(value: number, minInt: number, maxInt: number): number {
+  return clampInteger(Math.round(value * 100), minInt, maxInt)
+}
+
+export function intToRatio(value: number, minInt: number, maxInt: number): number {
+  return clampInteger(value, minInt, maxInt) / 100
+}
+
 export function lineHeightToInt(lineHeight: number): number {
-  return clampInteger(
-    Math.round(lineHeight * 100),
+  return ratioToInt(
+    lineHeight,
     TYPOGRAPHY_LIMITS.lineHeightInt.min,
     TYPOGRAPHY_LIMITS.lineHeightInt.max
   )
 }
 
 export function intToLineHeight(value: number): number {
-  return (
-    clampInteger(
-      value,
-      TYPOGRAPHY_LIMITS.lineHeightInt.min,
-      TYPOGRAPHY_LIMITS.lineHeightInt.max
-    ) / 100
+  return intToRatio(
+    value,
+    TYPOGRAPHY_LIMITS.lineHeightInt.min,
+    TYPOGRAPHY_LIMITS.lineHeightInt.max
+  )
+}
+
+export function paragraphSpacingToInt(paragraphSpacingEm: number): number {
+  return ratioToInt(
+    paragraphSpacingEm,
+    TYPOGRAPHY_LIMITS.paragraphSpacingInt.min,
+    TYPOGRAPHY_LIMITS.paragraphSpacingInt.max
+  )
+}
+
+export function intToParagraphSpacing(value: number): number {
+  return intToRatio(
+    value,
+    TYPOGRAPHY_LIMITS.paragraphSpacingInt.min,
+    TYPOGRAPHY_LIMITS.paragraphSpacingInt.max
   )
 }
 
@@ -189,28 +211,89 @@ export function IntegerStepper({
   )
 }
 
+export interface ReaderTypographyValues {
+  fontFamily: string
+  fontSizePx: number
+  lineHeight: number
+  paragraphSpacingEm: number
+  marginTopPx: number
+  marginBottomPx: number
+  marginHorizontalPx: number
+}
+
+export interface NumericTypographyField {
+  key: Exclude<keyof ReaderTypographyValues, 'fontFamily'>
+  idSuffix: string
+  label: string
+  min: number
+  max: number
+  step: number
+  unit?: string
+  toDisplay?: (stored: number) => number
+  fromDisplay?: (displayed: number) => number
+}
+
+export const FONT_FIELD_LABEL = 'Font'
+
+export const NUMERIC_TYPOGRAPHY_FIELDS: readonly NumericTypographyField[] = [
+  {
+    key: 'fontSizePx',
+    idSuffix: 'font-size',
+    label: 'Font Size',
+    unit: 'px',
+    ...TYPOGRAPHY_LIMITS.fontSizePx,
+  },
+  {
+    key: 'lineHeight',
+    idSuffix: 'line-height',
+    label: 'Line Height',
+    ...TYPOGRAPHY_LIMITS.lineHeightInt,
+    toDisplay: lineHeightToInt,
+    fromDisplay: intToLineHeight,
+  },
+  {
+    key: 'paragraphSpacingEm',
+    idSuffix: 'paragraph-spacing',
+    label: 'Paragraph Spacing',
+    ...TYPOGRAPHY_LIMITS.paragraphSpacingInt,
+    toDisplay: paragraphSpacingToInt,
+    fromDisplay: intToParagraphSpacing,
+  },
+  {
+    key: 'marginTopPx',
+    idSuffix: 'margin-top',
+    label: 'Top Margin',
+    unit: 'px',
+    ...TYPOGRAPHY_LIMITS.marginTopPx,
+  },
+  {
+    key: 'marginBottomPx',
+    idSuffix: 'margin-bottom',
+    label: 'Bottom Margin',
+    unit: 'px',
+    ...TYPOGRAPHY_LIMITS.marginBottomPx,
+  },
+  {
+    key: 'marginHorizontalPx',
+    idSuffix: 'margin-horizontal',
+    label: 'Left & Right Margin',
+    unit: 'px',
+    ...TYPOGRAPHY_LIMITS.marginHorizontalPx,
+  },
+] as const
+
 export interface TypographyControlsProps {
   idPrefix: string
-  fontFamily: string
-  onFontFamilyChange: (fontFamily: string) => void
-  fontSizePx: number
-  onFontSizePxChange: (fontSizePx: number) => void
-  lineHeight: number
-  onLineHeightChange: (lineHeight: number) => void
+  values: ReaderTypographyValues
+  onChange: (patch: Partial<ReaderTypographyValues>) => void
   layout: 'sidebar' | 'grid'
-  fontLabel?: string
 }
 
 export function TypographyControls({
   idPrefix,
-  fontFamily,
-  onFontFamilyChange,
-  fontSizePx,
-  onFontSizePxChange,
-  lineHeight,
-  onLineHeightChange,
+  values,
+  onChange,
   layout,
-  fontLabel = 'Japanese Serif Font',
 }: TypographyControlsProps) {
   const isGrid = layout === 'grid'
   const fontSelectId = `${idPrefix}-jp-font`
@@ -221,12 +304,12 @@ export function TypographyControls({
         htmlFor={fontSelectId}
         className={`${isGrid ? 'font-medium' : 'font-semibold'} block`}
       >
-        {fontLabel}
+        {FONT_FIELD_LABEL}
       </label>
       <select
         id={fontSelectId}
-        value={normalizeReadingFontFamily(fontFamily)}
-        onChange={(e) => onFontFamilyChange(e.target.value)}
+        value={normalizeReadingFontFamily(values.fontFamily)}
+        onChange={(e) => onChange({ fontFamily: e.target.value })}
         className={`w-full text-xs border rounded-ui-control ${isGrid ? 'px-3 py-2' : 'px-2.5 py-1.5'}`}
         style={{
           backgroundColor: 'var(--bg-elevated)',
@@ -243,30 +326,42 @@ export function TypographyControls({
     </div>
   )
 
+  const steppers = NUMERIC_TYPOGRAPHY_FIELDS.map((field) => {
+    const storedValue = values[field.key]
+    const displayedValue = field.toDisplay ? field.toDisplay(storedValue) : storedValue
+    return (
+      <IntegerStepper
+        key={field.key}
+        id={`${idPrefix}-${field.idSuffix}`}
+        label={field.label}
+        value={displayedValue}
+        min={field.min}
+        max={field.max}
+        step={field.step}
+        unit={field.unit}
+        layout={isGrid ? 'stacked' : 'row'}
+        onChange={(next) =>
+          onChange({
+            [field.key]: field.fromDisplay ? field.fromDisplay(next) : next,
+          })
+        }
+      />
+    )
+  })
+
+  if (isGrid) {
+    return (
+      <div className="space-y-section text-xs">
+        {fontControl}
+        <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-5">{steppers}</div>
+      </div>
+    )
+  }
+
   return (
-    <div className={isGrid ? 'grid grid-cols-1 md:grid-cols-3 gap-5 text-xs' : 'space-y-section'}>
+    <div className="space-y-section">
       {fontControl}
-      <IntegerStepper
-        id={`${idPrefix}-font-size`}
-        label="Font Size"
-        value={fontSizePx}
-        min={TYPOGRAPHY_LIMITS.fontSizePx.min}
-        max={TYPOGRAPHY_LIMITS.fontSizePx.max}
-        step={TYPOGRAPHY_LIMITS.fontSizePx.step}
-        unit="px"
-        layout={isGrid ? 'stacked' : 'row'}
-        onChange={onFontSizePxChange}
-      />
-      <IntegerStepper
-        id={`${idPrefix}-line-height`}
-        label="Line Height"
-        value={lineHeightToInt(lineHeight)}
-        min={TYPOGRAPHY_LIMITS.lineHeightInt.min}
-        max={TYPOGRAPHY_LIMITS.lineHeightInt.max}
-        step={TYPOGRAPHY_LIMITS.lineHeightInt.step}
-        layout={isGrid ? 'stacked' : 'row'}
-        onChange={(next) => onLineHeightChange(intToLineHeight(next))}
-      />
+      {steppers}
     </div>
   )
 }

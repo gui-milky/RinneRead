@@ -152,10 +152,6 @@ describe('WCAG 2.1 contrast guarantees', () => {
       for (const hl of Object.values(theme.reader.vocabHighlights)) {
         const hlBg = compositeOver(parseColor(hl.bg), readerBg)
         expect(contrastRatio(readerText, hlBg)).toBeGreaterThanOrEqual(7.0)
-
-        const underlineHex = hl.underline.match(/#[0-9A-Fa-f]{6}/)?.[0]
-        expect(underlineHex).toBeDefined()
-        expect(contrastRatio(parseColor(underlineHex!), readerBg)).toBeGreaterThanOrEqual(3.0)
       }
     }
   })

@@ -14,6 +14,10 @@ export interface PreferencesState {
   accentColor: AccentColor
   fontSizePx: number
   lineHeight: number
+  paragraphSpacingEm: number
+  marginTopPx: number
+  marginBottomPx: number
+  marginHorizontalPx: number
   fontFamily: string
   flow: ReaderFlow
   hoverLookupEnabled: boolean
@@ -23,19 +27,17 @@ export interface PreferencesState {
 type PreferencesAction =
   | { type: 'hydrate'; prefs: AppPreferences }
   | { type: 'mark_hydrated' }
-  | { type: 'set_theme'; theme: ReaderTheme }
-  | { type: 'set_accent_color'; accentColor: AccentColor }
-  | { type: 'set_font_size'; fontSizePx: number }
-  | { type: 'set_line_height'; lineHeight: number }
-  | { type: 'set_font_family'; fontFamily: string }
-  | { type: 'set_flow'; flow: ReaderFlow }
-  | { type: 'set_hover_lookup'; enabled: boolean }
+  | { type: 'patch'; patch: AppPreferencesUpdate }
 
 const INITIAL_PREFERENCES: PreferencesState = {
   theme: DEFAULT_APP_PREFERENCES.theme,
   accentColor: DEFAULT_APP_PREFERENCES.accentColor,
   fontSizePx: DEFAULT_APP_PREFERENCES.fontSizePx,
   lineHeight: DEFAULT_APP_PREFERENCES.lineHeight,
+  paragraphSpacingEm: DEFAULT_APP_PREFERENCES.paragraphSpacingEm,
+  marginTopPx: DEFAULT_APP_PREFERENCES.marginTopPx,
+  marginBottomPx: DEFAULT_APP_PREFERENCES.marginBottomPx,
+  marginHorizontalPx: DEFAULT_APP_PREFERENCES.marginHorizontalPx,
   fontFamily: DEFAULT_APP_PREFERENCES.fontFamily,
   flow: DEFAULT_APP_PREFERENCES.flow,
   hoverLookupEnabled: DEFAULT_APP_PREFERENCES.hoverLookupEnabled,
@@ -50,6 +52,12 @@ function preferencesReducer(state: PreferencesState, action: PreferencesAction):
         accentColor: action.prefs.accentColor ?? DEFAULT_APP_PREFERENCES.accentColor,
         fontSizePx: action.prefs.fontSizePx,
         lineHeight: action.prefs.lineHeight,
+        paragraphSpacingEm:
+          action.prefs.paragraphSpacingEm ?? DEFAULT_APP_PREFERENCES.paragraphSpacingEm,
+        marginTopPx: action.prefs.marginTopPx ?? DEFAULT_APP_PREFERENCES.marginTopPx,
+        marginBottomPx: action.prefs.marginBottomPx ?? DEFAULT_APP_PREFERENCES.marginBottomPx,
+        marginHorizontalPx:
+          action.prefs.marginHorizontalPx ?? DEFAULT_APP_PREFERENCES.marginHorizontalPx,
         fontFamily: action.prefs.fontFamily,
         flow: action.prefs.flow,
         hoverLookupEnabled: action.prefs.hoverLookupEnabled,
@@ -57,24 +65,17 @@ function preferencesReducer(state: PreferencesState, action: PreferencesAction):
       }
     case 'mark_hydrated':
       return { ...state, hydrated: true }
-    case 'set_theme':
-      return { ...state, theme: action.theme }
-    case 'set_accent_color':
-      return { ...state, accentColor: action.accentColor }
-    case 'set_font_size':
-      return { ...state, fontSizePx: action.fontSizePx }
-    case 'set_line_height':
-      return { ...state, lineHeight: action.lineHeight }
-    case 'set_font_family':
-      return { ...state, fontFamily: action.fontFamily }
-    case 'set_flow':
-      return { ...state, flow: action.flow }
-    case 'set_hover_lookup':
-      return { ...state, hoverLookupEnabled: action.enabled }
+    case 'patch': {
+      const definedPatch = Object.fromEntries(
+        Object.entries(action.patch).filter(([, v]) => v !== undefined)
+      ) as Partial<PreferencesState>
+      return { ...state, ...definedPatch }
+    }
   }
 }
 
 export interface PreferencesContextValue extends PreferencesState {
+  updatePreferences: (patch: AppPreferencesUpdate) => void
   setTheme: (theme: ReaderTheme) => void
   setAccentColor: (accentColor: AccentColor) => void
   setFontSizePx: (size: number) => void
@@ -113,7 +114,8 @@ export function PreferencesProvider({ children }: { children: ReactNode }) {
     document.documentElement.setAttribute('data-accent', state.accentColor)
   }, [state.accentColor])
 
-  const persist = useCallback((patch: AppPreferencesUpdate) => {
+  const updatePreferences = useCallback((patch: AppPreferencesUpdate) => {
+    dispatch({ type: 'patch', patch })
     backend
       .updateAppPreferences(patch)
       .catch((err) => console.error('Failed to save preferences:', err))
@@ -122,36 +124,16 @@ export function PreferencesProvider({ children }: { children: ReactNode }) {
   const value = useMemo<PreferencesContextValue>(
     () => ({
       ...state,
-      setTheme: (theme) => {
-        dispatch({ type: 'set_theme', theme })
-        persist({ theme })
-      },
-      setAccentColor: (accentColor) => {
-        dispatch({ type: 'set_accent_color', accentColor })
-        persist({ accentColor })
-      },
-      setFontSizePx: (fontSizePx) => {
-        dispatch({ type: 'set_font_size', fontSizePx })
-        persist({ fontSizePx })
-      },
-      setLineHeight: (lineHeight) => {
-        dispatch({ type: 'set_line_height', lineHeight })
-        persist({ lineHeight })
-      },
-      setFontFamily: (fontFamily) => {
-        dispatch({ type: 'set_font_family', fontFamily })
-        persist({ fontFamily })
-      },
-      setFlow: (flow) => {
-        dispatch({ type: 'set_flow', flow })
-        persist({ flow })
-      },
-      setHoverLookupEnabled: (enabled) => {
-        dispatch({ type: 'set_hover_lookup', enabled })
-        persist({ hoverLookupEnabled: enabled })
-      },
+      updatePreferences,
+      setTheme: (theme) => updatePreferences({ theme }),
+      setAccentColor: (accentColor) => updatePreferences({ accentColor }),
+      setFontSizePx: (fontSizePx) => updatePreferences({ fontSizePx }),
+      setLineHeight: (lineHeight) => updatePreferences({ lineHeight }),
+      setFontFamily: (fontFamily) => updatePreferences({ fontFamily }),
+      setFlow: (flow) => updatePreferences({ flow }),
+      setHoverLookupEnabled: (hoverLookupEnabled) => updatePreferences({ hoverLookupEnabled }),
     }),
-    [state, persist]
+    [state, updatePreferences]
   )
 
   return <PreferencesContext value={value}>{children}</PreferencesContext>

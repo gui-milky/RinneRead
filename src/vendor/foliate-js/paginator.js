@@ -292,12 +292,13 @@ class View {
         if (this.#column) this.columnize(layout)
         else this.scrolled(layout)
     }
-    scrolled({ gap, columnWidth }) {
+    scrolled({ gap, columnWidth, marginTop = 0, marginBottom = 0, marginHorizontal }) {
         const vertical = this.#vertical
         const doc = this.document
+        const inlinePad = Number.isFinite(marginHorizontal) ? marginHorizontal : gap
         setStylesImportant(doc.documentElement, {
             'box-sizing': 'border-box',
-            'padding': vertical ? `${gap}px 0` : `0 ${gap}px`,
+            'padding': vertical ? `${marginTop}px 0 ${marginBottom}px 0` : `0 ${inlinePad}px`,
             'column-width': 'auto',
             'height': 'auto',
             'width': 'auto',
@@ -342,18 +343,22 @@ class View {
         this.expand()
     }
     setImageSize() {
-        const { width, height, margin } = this.#layout
+        const { width, height, margin, marginTop = margin, marginBottom = margin } = this.#layout
         const vertical = this.#vertical
         const doc = this.document
+        const horizontalMaxHeight = Math.max(
+            120,
+            this.#column ? height : height - marginTop - marginBottom,
+        )
         for (const el of doc.body.querySelectorAll('img, svg, video')) {
             // preserve max size if they are already set
             const { maxHeight, maxWidth } = doc.defaultView.getComputedStyle(el)
             setStylesImportant(el, {
                 'max-height': vertical
                     ? (maxHeight !== 'none' && maxHeight !== '0px' ? maxHeight : '100%')
-                    : `${height - margin * 2}px`,
+                    : `${horizontalMaxHeight}px`,
                 'max-width': vertical
-                    ? `${width - margin * 2}px`
+                    ? `${Math.max(120, width - margin * 2)}px`
                     : (maxWidth !== 'none' && maxWidth !== '0px' ? maxWidth : '100%'),
                 'object-fit': 'contain',
                 'page-break-inside': 'avoid',
@@ -396,8 +401,10 @@ class View {
             const otherSide = this.#vertical ? 'height' : 'width'
             const contentSize = documentElement.getBoundingClientRect()[side]
             const expandedSize = contentSize
-            const { margin } = this.#layout
-            const padding = this.#vertical ? `0 ${margin}px` : `${margin}px 0`
+            const { margin, marginTop = margin, marginBottom = margin, marginHorizontal = margin } = this.#layout
+            const padding = this.#vertical
+                ? `0 ${marginHorizontal}px`
+                : `${marginTop}px 0 ${marginBottom}px 0`
             this.#element.style.padding = padding
             this.#iframe.style[side] = `${expandedSize}px`
             this.#element.style[side] = `${expandedSize}px`
@@ -428,7 +435,7 @@ class View {
 // NOTE: everything here assumes the so-called "negative scroll type" for RTL
 export class Paginator extends HTMLElement {
     static observedAttributes = [
-        'flow', 'gap', 'margin',
+        'flow', 'gap', 'margin', 'margin-top', 'margin-bottom', 'margin-horizontal',
         'max-inline-size', 'max-block-size', 'max-column-count',
     ]
     #root = this.attachShadow({ mode: 'closed' })
@@ -442,6 +449,9 @@ export class Paginator extends HTMLElement {
     #vertical = false
     #rtl = false
     #margin = 0
+    #marginTop = 0
+    #marginBottom = 0
+    #marginHorizontal = 0
     #index = -1
     #anchor = 0 // anchor view to a fraction (0-1), Range, or Element
     #justAnchored = false
@@ -471,6 +481,9 @@ export class Paginator extends HTMLElement {
         #top {
             --_gap: 7%;
             --_margin: 48px;
+            --_margin-top: var(--_margin);
+            --_margin-bottom: var(--_margin);
+            --_margin-horizontal: var(--_half-gap);
             --_max-inline-size: 720px;
             --_max-block-size: 1440px;
             --_max-column-count: 2;
@@ -481,15 +494,15 @@ export class Paginator extends HTMLElement {
             --_max-height: var(--_max-block-size);
             display: grid;
             grid-template-columns:
-                minmax(var(--_half-gap), 1fr)
+                minmax(var(--_margin-horizontal), 1fr)
                 var(--_half-gap)
                 minmax(0, calc(var(--_max-width) - var(--_gap)))
                 var(--_half-gap)
-                minmax(var(--_half-gap), 1fr);
+                minmax(var(--_margin-horizontal), 1fr);
             grid-template-rows:
-                minmax(var(--_margin), 1fr)
+                minmax(var(--_margin-top), 1fr)
                 minmax(0, var(--_max-height))
-                minmax(var(--_margin), 1fr);
+                minmax(var(--_margin-bottom), 1fr);
             &.vertical {
                 --_max-column-count-spread: var(--_max-column-count-portrait);
                 --_max-width: var(--_max-block-size);
@@ -503,6 +516,21 @@ export class Paginator extends HTMLElement {
                     --_max-column-count-spread: var(--_max-column-count);
                 }
             }
+        }
+        :host([margin-top]) #top,
+        :host([margin-bottom]) #top {
+            grid-template-rows:
+                var(--_margin-top)
+                minmax(0, 1fr)
+                var(--_margin-bottom);
+        }
+        :host([margin-horizontal]) #top {
+            grid-template-columns:
+                var(--_margin-horizontal)
+                var(--_half-gap)
+                minmax(0, 1fr)
+                var(--_half-gap)
+                var(--_margin-horizontal);
         }
         #background {
             grid-column: 1 / -1;
@@ -521,15 +549,15 @@ export class Paginator extends HTMLElement {
         #header {
             grid-column: 3 / 4;
             grid-row: 1;
+            display: grid;
+            height: var(--_margin-top);
         }
         #footer {
             grid-column: 3 / 4;
             grid-row: 3;
             align-self: end;
-        }
-        #header, #footer {
             display: grid;
-            height: var(--_margin);
+            height: var(--_margin-bottom);
         }
         :is(#header, #footer) > * {
             display: flex;
@@ -641,6 +669,12 @@ export class Paginator extends HTMLElement {
             case 'max-column-count':
                 this.#top.style.setProperty('--_' + name, value)
                 break
+            case 'margin-top':
+            case 'margin-bottom':
+            case 'margin-horizontal':
+                this.#top.style.setProperty('--_' + name, value)
+                if (this.scrolled) this.render()
+                break
             case 'max-inline-size':
                 // needs explicit `render()` as it doesn't necessarily resize
                 this.#top.style.setProperty('--_' + name, value)
@@ -695,7 +729,19 @@ export class Paginator extends HTMLElement {
         const style = getComputedStyle(this.#top)
         const maxInlineSize = parseFloat(style.getPropertyValue('--_max-inline-size'))
         const maxColumnCount = parseInt(style.getPropertyValue('--_max-column-count-spread'))
-        const margin = parseFloat(style.getPropertyValue('--_margin'))
+        const baseMargin = parseFloat(style.getPropertyValue('--_margin')) || 0
+        const parsedMarginTop = parseFloat(style.getPropertyValue('--_margin-top'))
+        const parsedMarginBottom = parseFloat(style.getPropertyValue('--_margin-bottom'))
+        const parsedMarginHorizontal = parseFloat(style.getPropertyValue('--_margin-horizontal'))
+        const marginTop = Number.isFinite(parsedMarginTop) ? parsedMarginTop : baseMargin
+        const marginBottom = Number.isFinite(parsedMarginBottom) ? parsedMarginBottom : baseMargin
+        const marginHorizontal = Number.isFinite(parsedMarginHorizontal)
+            ? parsedMarginHorizontal
+            : baseMargin
+        const margin = Math.max(marginTop, marginBottom)
+        this.#marginTop = marginTop
+        this.#marginBottom = marginBottom
+        this.#marginHorizontal = marginHorizontal
         this.#margin = margin
 
         const g = parseFloat(style.getPropertyValue('--_gap')) / 100
@@ -730,7 +776,7 @@ export class Paginator extends HTMLElement {
             this.#header.replaceChildren()
             this.#footer.replaceChildren()
 
-            return { flow, margin, gap, columnWidth }
+            return { flow, margin, marginTop, marginBottom, marginHorizontal, gap, columnWidth }
         }
 
         const divisor = Math.min(maxColumnCount, Math.ceil(size / maxInlineSize))
@@ -754,7 +800,7 @@ export class Paginator extends HTMLElement {
         this.#header.replaceChildren(...heads)
         this.#footer.replaceChildren(...feet)
 
-        return { height, width, margin, gap, columnWidth }
+        return { height, width, margin, marginTop, marginBottom, marginHorizontal, gap, columnWidth }
     }
     render() {
         if (!this.#view) return
@@ -871,11 +917,12 @@ export class Paginator extends HTMLElement {
     #getRectMapper() {
         if (this.scrolled) {
             const size = this.viewSize
-            const margin = this.#margin
+            const verticalMargin = this.#marginHorizontal
+            const topMargin = this.#marginTop
             return this.#vertical
                 ? ({ left, right }) =>
-                    ({ left: size - right - margin, right: size - left - margin })
-                : ({ top, bottom }) => ({ left: top + margin, right: bottom + margin })
+                    ({ left: size - right - verticalMargin, right: size - left - verticalMargin })
+                : ({ top, bottom }) => ({ left: top + topMargin, right: bottom + topMargin })
         }
         const pxSize = this.pages * this.size
         return this.#rtl
@@ -887,7 +934,8 @@ export class Paginator extends HTMLElement {
     }
     async #scrollToRect(rect, reason) {
         if (this.scrolled) {
-            const offset = this.#getRectMapper()(rect).left - this.#margin
+            const startMargin = this.#vertical ? this.#marginHorizontal : this.#marginTop
+            const offset = this.#getRectMapper()(rect).left - startMargin
             return this.#scrollTo(offset, reason)
         }
         const offset = this.#getRectMapper()(rect).left
@@ -948,8 +996,12 @@ export class Paginator extends HTMLElement {
         await this.#scrollToPage(newPage + 1, reason)
     }
     #getVisibleRange() {
-        if (this.scrolled) return getVisibleRange(this.#view.document,
-            this.start + this.#margin, this.end - this.#margin, this.#getRectMapper())
+        if (this.scrolled) {
+            const startMargin = this.#vertical ? this.#marginHorizontal : this.#marginTop
+            const endMargin = this.#vertical ? this.#marginHorizontal : this.#marginBottom
+            return getVisibleRange(this.#view.document,
+                this.start + startMargin, this.end - endMargin, this.#getRectMapper())
+        }
         const size = this.#rtl ? -this.size : this.size
         return getVisibleRange(this.#view.document,
             this.start - size, this.end - size, this.#getRectMapper())

@@ -1,7 +1,12 @@
 import { describe, expect, it } from 'vitest'
-import { groupDictEntries } from '@/engines/dictionaryGrouping'
+import {
+  findMatchingVocabForGroup,
+  groupDictEntries,
+  isPartialSelectionMatch,
+  resolveVocabSaveTarget,
+} from '@/engines/dictionaryGrouping'
 import { computeDictionaryLayout, type Rect } from '@/engines/popoverPosition'
-import type { DictEntry } from '@/types/models'
+import type { DictEntry, DictLookupResult, GlobalVocab } from '@/types/models'
 
 function rectsOverlap(a: Rect, b: Rect): boolean {
   return a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top
@@ -20,6 +25,7 @@ describe('groupDictEntries', () => {
         definitions: ['secondhand bookstore', 'used bookshop'],
         tags: ['n'],
         matchedSurface: '古書店',
+        matchedTerm: '古書店',
         deinflectionReasons: [],
       },
       {
@@ -32,6 +38,7 @@ describe('groupDictEntries', () => {
         definitions: ['Secondhand Bookstore ', 'antiquarian bookshop'],
         tags: ['n', 'noun'],
         matchedSurface: '古書店',
+        matchedTerm: '古書店',
         deinflectionReasons: [],
       },
     ]
@@ -61,6 +68,7 @@ describe('groupDictEntries', () => {
         definitions: ['flower'],
         tags: ['n'],
         matchedSurface: 'はな',
+        matchedTerm: 'はな',
         deinflectionReasons: [],
       },
       {
@@ -73,6 +81,7 @@ describe('groupDictEntries', () => {
         definitions: ['nose'],
         tags: ['n'],
         matchedSurface: 'はな',
+        matchedTerm: 'はな',
         deinflectionReasons: [],
       },
     ]
@@ -80,6 +89,156 @@ describe('groupDictEntries', () => {
     const grouped = groupDictEntries(entries)
     expect(grouped).toHaveLength(2)
     expect(grouped.map((g) => g.expression)).toEqual(['花', '鼻'])
+  })
+})
+
+describe('resolveVocabSaveTarget (Option A: page-script-first)', () => {
+  const makeEntry = (overrides: Partial<DictEntry>): DictEntry => ({
+    id: 1,
+    dictionaryTitle: 'JMdict (English)',
+    expression: '頷く',
+    reading: 'うなずく',
+    rules: 'v5',
+    score: 900,
+    definitions: ['to nod', 'to bow one\'s head in assent'],
+    tags: ['v5k'],
+    matchedSurface: 'うなずいた',
+    matchedTerm: 'うなずく',
+    deinflectionReasons: ['past'],
+    ...overrides,
+  })
+
+  it('saves page-script Hiragana lemma and links JMdict Kanji expression in surfaceForms', () => {
+    const entries = [makeEntry({})]
+    const [group] = groupDictEntries(entries)
+    const lookup: DictLookupResult = {
+      query: 'うなずいた',
+      matchedLength: 5,
+      entries,
+      globalVocab: null,
+    }
+
+    const target = resolveVocabSaveTarget({ lookup, activeGroup: group, existingVocab: null })
+    expect(target).toEqual({
+      lemma: 'うなずく',
+      reading: 'うなずく',
+      surfaceForms: ['頷く'],
+      glossSummary: "to nod; to bow one's head in assent",
+    })
+  })
+
+  it('preserves Katakana page spelling and links both Kanji and Hiragana in surfaceForms', () => {
+    const entries = [
+      makeEntry({
+        expression: '兎',
+        reading: 'うさぎ',
+        rules: 'n',
+        definitions: ['rabbit'],
+        matchedSurface: 'ウサギ',
+        matchedTerm: 'うさぎ',
+        deinflectionReasons: [],
+      }),
+    ]
+    const [group] = groupDictEntries(entries)
+    const lookup: DictLookupResult = {
+      query: 'ウサギ',
+      matchedLength: 3,
+      entries,
+      globalVocab: null,
+    }
+
+    const target = resolveVocabSaveTarget({ lookup, activeGroup: group, existingVocab: null })
+    expect(target).toEqual({
+      lemma: 'ウサギ',
+      reading: 'うさぎ',
+      surfaceForms: ['兎', 'うさぎ'],
+      glossSummary: 'rabbit',
+    })
+  })
+
+  it('allows saving raw selected text on partial dictionary matches or when dictionary has no entry', () => {
+    const partialEntries = [
+      makeEntry({
+        expression: '小鳥',
+        reading: 'ことり',
+        definitions: ['small bird'],
+        matchedSurface: '小鳥',
+        matchedTerm: '小鳥',
+        deinflectionReasons: [],
+      }),
+    ]
+    const [group] = groupDictEntries(partialEntries)
+    const partialLookup: DictLookupResult = {
+      query: '小鳥遊',
+      matchedLength: 2,
+      entries: partialEntries,
+      globalVocab: null,
+    }
+
+    expect(isPartialSelectionMatch(partialLookup, true)).toBe(true)
+    expect(isPartialSelectionMatch(partialLookup, false)).toBe(false)
+
+    const rawTarget = resolveVocabSaveTarget({
+      lookup: partialLookup,
+      activeGroup: group,
+      existingVocab: null,
+      preferRawSelection: true,
+    })
+    expect(rawTarget).toEqual({
+      lemma: '小鳥遊',
+      reading: '小鳥遊',
+      surfaceForms: [],
+      glossSummary: '',
+    })
+
+    const unlistedLookup: DictLookupResult = {
+      query: '魔導書',
+      matchedLength: 0,
+      entries: [],
+      globalVocab: null,
+    }
+    const unlistedTarget = resolveVocabSaveTarget({
+      lookup: unlistedLookup,
+      activeGroup: null,
+      existingVocab: null,
+    })
+    expect(unlistedTarget).toEqual({
+      lemma: '魔導書',
+      reading: '魔導書',
+      surfaceForms: [],
+      glossSummary: '',
+    })
+  })
+
+  it('reuses existing saved entry across Hiragana/Kanji variants without duplicating', () => {
+    const existing: GlobalVocab = {
+      id: 'v-1',
+      lemma: 'うなずく',
+      reading: 'うなずく',
+      status: 'learning',
+      customNote: 'nod',
+      glossSummary: 'to nod',
+      surfaceForms: ['頷く'],
+      encounterCount: 1,
+      createdAt: 1,
+      updatedAt: 1,
+    }
+    const kanjiEntries = [
+      makeEntry({
+        matchedSurface: '頷いた',
+        matchedTerm: '頷く',
+      }),
+    ]
+    const [kanjiGroup] = groupDictEntries(kanjiEntries)
+    expect(findMatchingVocabForGroup([existing], kanjiGroup)?.id).toBe('v-1')
+
+    const target = resolveVocabSaveTarget({
+      lookup: { query: '頷いた', matchedLength: 3, entries: kanjiEntries, globalVocab: existing },
+      activeGroup: kanjiGroup,
+      existingVocab: existing,
+    })
+    expect(target?.lemma).toBe('うなずく')
+    expect(target?.surfaceForms).toEqual(['頷く'])
   })
 })
 

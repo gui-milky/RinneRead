@@ -12,6 +12,10 @@ export interface AppPreferences {
   fontFamily: string
   fontSizePx: number
   lineHeight: number
+  paragraphSpacingEm: number
+  marginTopPx: number
+  marginBottomPx: number
+  marginHorizontalPx: number
   flow: ReaderFlow
   hoverLookupEnabled: boolean
   updatedAt: number
@@ -23,6 +27,10 @@ export interface AppPreferencesUpdate {
   fontFamily?: string
   fontSizePx?: number
   lineHeight?: number
+  paragraphSpacingEm?: number
+  marginTopPx?: number
+  marginBottomPx?: number
+  marginHorizontalPx?: number
   flow?: ReaderFlow
   hoverLookupEnabled?: boolean
 }
@@ -45,6 +53,10 @@ export interface Book {
   fontFamily?: string | null
   fontSizePx?: number | null
   lineHeight?: number | null
+  paragraphSpacingEm?: number | null
+  marginTopPx?: number | null
+  marginBottomPx?: number | null
+  marginHorizontalPx?: number | null
   flow?: ReaderFlow | null
   readingTimeMs?: number
   addedAt: number
@@ -61,6 +73,10 @@ export interface BookSettingsUpdate {
   fontFamily?: string
   fontSizePx?: number
   lineHeight?: number
+  paragraphSpacingEm?: number
+  marginTopPx?: number
+  marginBottomPx?: number
+  marginHorizontalPx?: number
   flow?: ReaderFlow
   resetAppearance?: boolean
 }
@@ -118,6 +134,7 @@ export interface GlobalVocab {
   status: VocabStatus
   customNote: string
   glossSummary: string
+  surfaceForms: string[]
   encounterCount: number
   createdAt: number
   updatedAt: number
@@ -129,6 +146,7 @@ export interface UpsertVocabInput {
   status: VocabStatus
   customNote: string
   glossSummary: string
+  surfaceForms?: string[]
 }
 
 export interface ReadingOverride {
@@ -205,6 +223,7 @@ export interface DictEntry {
   definitions: string[]
   tags: string[]
   matchedSurface: string
+  matchedTerm: string
   deinflectionReasons: string[]
 }
 
