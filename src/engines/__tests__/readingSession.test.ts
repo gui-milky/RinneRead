@@ -108,6 +108,7 @@ describe('bookAppearance resolution', () => {
     })
 
     expect(hasBookAppearanceOverrides(book)).toBe(true)
+    expect(hasBookAppearanceOverrides(makeBook({ theme: 'paper' }))).toBe(false)
     expect(hasBookAppearanceOverrides(makeBook({ marginHorizontalPx: 64 }))).toBe(true)
     expect(hasBookAppearanceOverrides(makeBook({ paragraphSpacingEm: 0.4 }))).toBe(true)
     const resolved = resolveBookAppearance(book, {

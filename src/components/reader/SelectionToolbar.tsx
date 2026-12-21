@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { Search, Copy, StickyNote, BookOpenText, X, Check } from 'lucide-react'
 import { NOTE_COLORS, NOTE_COLOR_ORDER } from '@/theme/appearance'
 import type { ActiveSelection, NoteColor } from '@/types/models'
@@ -7,6 +7,13 @@ interface SelectionToolbarProps {
   selection: ActiveSelection
   bookHash: string
   position?: { top: number; left: number }
+  popoverPosition?: {
+    top: number
+    bottom?: number
+    left: number
+    width: number
+    maxHeight: number
+  }
   dictionaryOpen?: boolean
   onSaveNote: (payload: {
     highlightText: string
@@ -33,6 +40,7 @@ interface SelectionToolbarProps {
 export function SelectionToolbar({
   selection,
   position,
+  popoverPosition,
   dictionaryOpen,
   onSaveNote,
   onSearch,
@@ -47,6 +55,7 @@ export function SelectionToolbar({
   const [noteBody, setNoteBody] = useState('')
   const [tagsRaw, setTagsRaw] = useState('')
   const [copied, setCopied] = useState(false)
+  const noteBodyRef = useRef<HTMLTextAreaElement | null>(null)
 
   useEffect(() => {
     setTitleText(selection.text)
@@ -61,6 +70,12 @@ export function SelectionToolbar({
       setComposerOpen(false)
     }
   }, [dictionaryOpen])
+
+  useEffect(() => {
+    if (composerOpen) {
+      noteBodyRef.current?.focus({ preventScroll: true })
+    }
+  }, [composerOpen])
 
   const quickHighlight = async (color: NoteColor) => {
     setSelectedColor(color)
@@ -101,20 +116,21 @@ export function SelectionToolbar({
   const leftPx = position?.left ?? Math.max(16, selection.rect.left)
 
   return (
-    <div
-      data-reader-overlay="true"
-      className="absolute z-[45] select-none"
-      style={{ top: `${topPx}px`, left: `${leftPx}px`, maxWidth: 'min(460px, calc(100% - 24px))' }}
-      onMouseDown={(e) => e.stopPropagation()}
-    >
-      {/* Main Compact Toolbar (Never hidden by dictionary lookups!) */}
+    <>
       <div
-        className="w-fit flex items-center gap-1.5 px-2.5 py-1.5 rounded-ui-control border shadow-lg"
-        style={{
-          backgroundColor: 'var(--bg-elevated)',
-          borderColor: 'var(--border-strong)',
-        }}
+        data-reader-overlay="true"
+        className="absolute z-[45] select-none"
+        style={{ top: `${topPx}px`, left: `${leftPx}px`, maxWidth: 'min(460px, calc(100% - 24px))' }}
+        onMouseDown={(e) => e.stopPropagation()}
       >
+        {/* Main Compact Toolbar (Never hidden by dictionary lookups!) */}
+        <div
+          className="w-fit flex items-center gap-1.5 px-2.5 py-1.5 rounded-ui-control border shadow-lg"
+          style={{
+            backgroundColor: 'var(--bg-elevated)',
+            borderColor: 'var(--border-strong)',
+          }}
+        >
         {/* 1-click Pastel Highlight Dots */}
         <div className="flex items-center gap-1 pr-1.5 border-r" style={{ borderColor: 'var(--border-subtle)' }}>
           {NOTE_COLOR_ORDER.map((c) => (
@@ -122,7 +138,7 @@ export function SelectionToolbar({
               key={c}
               type="button"
               onClick={() => (composerOpen ? setSelectedColor(c) : quickHighlight(c))}
-              title={`Highlight ${NOTE_COLORS[c].label} (${NOTE_COLORS[c].jaLabel})`}
+              title={`Highlight ${NOTE_COLORS[c].label}`}
               className="w-5 h-5 rounded-full border transition-transform hover:scale-110 cursor-pointer"
               style={{
                 backgroundColor: NOTE_COLORS[c].swatch,
@@ -203,15 +219,28 @@ export function SelectionToolbar({
           <X className="w-3.5 h-3.5" />
         </button>
       </div>
+      </div>
 
-      {/* Inline Note Composer: Title (Selected) + Grey Line (Surrounding Sentence) + Note */}
+      {/* Note Composer: replaces DictionaryPopover in the shared popover slot */}
       {composerOpen && (
         <form
+          data-reader-overlay="true"
+          onMouseDown={(e) => e.stopPropagation()}
           onSubmit={handleComposerSubmit}
-          className="mt-2 p-panel rounded-ui-card border shadow-xl space-y-group w-[360px]"
+          className="absolute z-40 overflow-y-auto p-panel rounded-ui-card border shadow-2xl space-y-group"
           style={{
+            top:
+              popoverPosition?.bottom !== undefined
+                ? undefined
+                : `${popoverPosition?.top ?? topPx + 48}px`,
+            bottom:
+              popoverPosition?.bottom !== undefined ? `${popoverPosition.bottom}px` : undefined,
+            left: `${popoverPosition?.left ?? leftPx}px`,
+            width: `${popoverPosition?.width ?? 360}px`,
+            maxHeight: popoverPosition ? `${popoverPosition.maxHeight}px` : undefined,
             backgroundColor: 'var(--bg-elevated)',
             borderColor: 'var(--border-strong)',
+            overscrollBehavior: 'contain',
           }}
         >
           <div>
@@ -251,11 +280,11 @@ export function SelectionToolbar({
 
           <div>
             <textarea
+              ref={noteBodyRef}
               rows={2}
               value={noteBody}
               onChange={(e) => setNoteBody(e.target.value)}
               placeholder="Write grammar notes, translation, or thoughts…"
-              autoFocus
               className="w-full px-2.5 py-1.5 rounded-ui-control text-xs border outline-none resize-y"
               style={{
                 backgroundColor: 'var(--bg-surface)',
@@ -292,6 +321,6 @@ export function SelectionToolbar({
           </div>
         </form>
       )}
-    </div>
+    </>
   )
 }

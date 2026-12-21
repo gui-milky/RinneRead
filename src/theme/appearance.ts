@@ -61,7 +61,6 @@ export const TYPOGRAPHY_LIMITS = {
 } as const
 
 export const BOOK_APPEARANCE_OVERRIDE_KEYS = [
-  'theme',
   'fontFamily',
   'fontSizePx',
   'lineHeight',
@@ -149,7 +148,6 @@ export interface ThemeReaderTokens {
 export interface ThemeDefinition {
   id: ReaderTheme
   label: string
-  jaLabel: string
   colorScheme: 'light' | 'dark'
   previewAccentKey: NoteColor
   ui: ThemeUiTokens
@@ -159,39 +157,34 @@ export interface ThemeDefinition {
 
 const PASTEL_META: Record<
   NoteColor,
-  { label: string; jaLabel: string; base: string; border: string; highlightFill: string }
+  { label: string; base: string; border: string; highlightFill: string }
 > = {
   sakura: {
     label: 'Sakura',
-    jaLabel: '桜',
     base: '#EAB8C0',
     border: '#D9949F',
     highlightFill: 'rgba(234, 184, 192, 0.45)',
   },
   matcha: {
     label: 'Matcha',
-    jaLabel: '抹茶',
     base: '#BBD6B8',
     border: '#8EB889',
     highlightFill: 'rgba(187, 214, 184, 0.48)',
   },
   wisteria: {
     label: 'Fuji',
-    jaLabel: '藤',
     base: '#CEC2E4',
     border: '#A794CC',
     highlightFill: 'rgba(206, 194, 228, 0.48)',
   },
   honey: {
     label: 'Honey',
-    jaLabel: '蜂蜜',
     base: '#EED69C',
     border: '#D6B15E',
     highlightFill: 'rgba(238, 214, 156, 0.50)',
   },
   sky: {
     label: 'Sora',
-    jaLabel: '空',
     base: '#B9D6EA',
     border: '#88B4D4',
     highlightFill: 'rgba(185, 214, 234, 0.48)',
@@ -229,7 +222,6 @@ const DARK_VOCAB_HIGHLIGHTS: Record<VocabHighlightKind, VocabHighlightStyle> = {
 function createTheme(params: {
   id: ReaderTheme
   label: string
-  jaLabel: string
   colorScheme: 'light' | 'dark'
   previewAccentKey: NoteColor
   ui: ThemeUiTokens
@@ -241,7 +233,6 @@ function createTheme(params: {
   return {
     id: params.id,
     label: params.label,
-    jaLabel: params.jaLabel,
     colorScheme: params.colorScheme,
     previewAccentKey: params.previewAccentKey,
     ui: params.ui,
@@ -263,7 +254,6 @@ export const THEMES: Record<ReaderTheme, ThemeDefinition> = {
   sepia: createTheme({
     id: 'sepia',
     label: 'Sepia',
-    jaLabel: '生成り',
     colorScheme: 'light',
     previewAccentKey: 'sakura',
     pastels: LIGHT_PASTELS,
@@ -291,7 +281,6 @@ export const THEMES: Record<ReaderTheme, ThemeDefinition> = {
   paper: createTheme({
     id: 'paper',
     label: 'Paper',
-    jaLabel: '和紙',
     colorScheme: 'light',
     previewAccentKey: 'sky',
     pastels: LIGHT_PASTELS,
@@ -319,7 +308,6 @@ export const THEMES: Record<ReaderTheme, ThemeDefinition> = {
   dark: createTheme({
     id: 'dark',
     label: 'Dark',
-    jaLabel: '墨色',
     colorScheme: 'dark',
     previewAccentKey: 'wisteria',
     pastels: DARK_PASTELS,
@@ -362,7 +350,6 @@ export const NOTE_COLOR_ORDER: readonly NoteColor[] = [
 
 export interface NoteColorStyle {
   label: string
-  jaLabel: string
   swatch: string
   border: string
   badgeBg: string
@@ -373,7 +360,6 @@ export interface NoteColorStyle {
 export const NOTE_COLORS: Record<NoteColor, NoteColorStyle> = {
   sakura: {
     label: PASTEL_META.sakura.label,
-    jaLabel: PASTEL_META.sakura.jaLabel,
     swatch: 'var(--pastel-sakura)',
     border: 'var(--pastel-sakura-border)',
     badgeBg: 'var(--pastel-sakura-soft)',
@@ -382,7 +368,6 @@ export const NOTE_COLORS: Record<NoteColor, NoteColorStyle> = {
   },
   matcha: {
     label: PASTEL_META.matcha.label,
-    jaLabel: PASTEL_META.matcha.jaLabel,
     swatch: 'var(--pastel-matcha)',
     border: 'var(--pastel-matcha-border)',
     badgeBg: 'var(--pastel-matcha-soft)',
@@ -391,7 +376,6 @@ export const NOTE_COLORS: Record<NoteColor, NoteColorStyle> = {
   },
   wisteria: {
     label: PASTEL_META.wisteria.label,
-    jaLabel: PASTEL_META.wisteria.jaLabel,
     swatch: 'var(--pastel-wisteria)',
     border: 'var(--pastel-wisteria-border)',
     badgeBg: 'var(--pastel-wisteria-soft)',
@@ -400,7 +384,6 @@ export const NOTE_COLORS: Record<NoteColor, NoteColorStyle> = {
   },
   honey: {
     label: PASTEL_META.honey.label,
-    jaLabel: PASTEL_META.honey.jaLabel,
     swatch: 'var(--pastel-honey)',
     border: 'var(--pastel-honey-border)',
     badgeBg: 'var(--pastel-honey-soft)',
@@ -409,7 +392,6 @@ export const NOTE_COLORS: Record<NoteColor, NoteColorStyle> = {
   },
   sky: {
     label: PASTEL_META.sky.label,
-    jaLabel: PASTEL_META.sky.jaLabel,
     swatch: 'var(--pastel-sky)',
     border: 'var(--pastel-sky-border)',
     badgeBg: 'var(--pastel-sky-soft)',
@@ -476,7 +458,6 @@ export const ACCENT_COLOR_ORDER: readonly AccentColor[] = NOTE_COLOR_ORDER
 export interface AccentOption {
   id: AccentColor
   label: string
-  jaLabel: string
   swatch: string
   border: string
   soft: string
@@ -486,7 +467,6 @@ export interface AccentOption {
 export const ACCENT_OPTIONS: readonly AccentOption[] = ACCENT_COLOR_ORDER.map((id) => ({
   id,
   label: NOTE_COLORS[id].label,
-  jaLabel: NOTE_COLORS[id].jaLabel,
   swatch: NOTE_COLORS[id].swatch,
   border: NOTE_COLORS[id].border,
   soft: NOTE_COLORS[id].badgeBg,

@@ -154,7 +154,7 @@ export function SettingsView() {
                     >
                       <div className="flex items-center justify-between mb-3">
                         <span className="text-sm font-semibold">
-                          {t.label} · {t.jaLabel}
+                          {t.label}
                         </span>
                         {selected && (
                           <span

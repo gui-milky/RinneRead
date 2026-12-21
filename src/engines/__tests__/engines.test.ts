@@ -618,6 +618,64 @@ describe('Marked Vocabulary Hover Hit-Testing', () => {
     expect(fakeHighlights.has('rinneread-vocab-learning')).toBe(false)
   })
 
+  it('updates known furigana classes in place for inflected auto-ruby and preserves pinned Name Readings without DOM mutation', () => {
+    const doc = document.implementation.createHTMLDocument('inplace-ruby')
+    doc.body.innerHTML = '<p>桜の下で珈琲を飲んだ</p>'
+
+    const tokens: JpToken[] = [
+      { surface: '桜', lemma: '桜', reading: 'さくら', pos: 'n', start: 0, end: 1, hasKanji: true },
+      { surface: '珈琲', lemma: '珈琲', reading: 'コーヒー', pos: 'n', start: 4, end: 6, hasKanji: true },
+      { surface: '飲ん', lemma: '飲む', reading: 'のん', pos: 'v', start: 7, end: 9, hasKanji: true },
+    ]
+    const overrides: ReadingOverride[] = [
+      {
+        bookHash: 'book-1',
+        surface: '桜',
+        customReading: 'おう',
+        updatedAt: 1,
+      },
+    ]
+
+    const initialIndex = buildVocabIndex([makeVocab('飲む', 'learning')])
+    applyAutoFurigana(doc, tokens, true, initialIndex, 'hide_known', overrides)
+    const idx = extractChapterTextIndex(doc)
+
+    const rubiesBefore = Array.from(doc.body.querySelectorAll('ruby'))
+    expect(rubiesBefore).toHaveLength(3)
+    expect(rubiesBefore[0].getAttribute('data-rinneread-override')).toBe('1')
+    expect(rubiesBefore[2].getAttribute('data-rinneread-lemma')).toBe('飲む')
+    expect(rubiesBefore[2].classList.contains('rinneread-known')).toBe(false)
+
+    // Saving 桜 and 飲む as known updates classes in place without calling applyAutoFurigana again
+    const updatedIndex = buildVocabIndex([
+      makeVocab('桜', 'known'),
+      makeVocab('飲む', 'known'),
+    ])
+    const updatedSpans = resolveMarkedVocabSpans(idx.plainText, tokens, updatedIndex)
+    applyGlobalVocabHighlights(doc, idx.segments, updatedSpans, updatedIndex, 'hide_known')
+
+    const rubiesAfter = Array.from(doc.body.querySelectorAll('ruby'))
+    expect(rubiesAfter).toHaveLength(3)
+    // Exact same DOM nodes — zero unwrap/replace/normalize churn
+    expect(rubiesAfter[0]).toBe(rubiesBefore[0])
+    expect(rubiesAfter[1]).toBe(rubiesBefore[1])
+    expect(rubiesAfter[2]).toBe(rubiesBefore[2])
+    // Pinned Name Reading stays visible even when marked known
+    expect(rubiesAfter[0].classList.contains('rinneread-known')).toBe(false)
+    // Inflected auto-furigana (飲ん -> lemma 飲む) hides in place under Hide Known
+    expect(rubiesAfter[2].classList.contains('rinneread-known')).toBe(true)
+
+    // Reverting 飲む back to learning restores furigana in place
+    const revertedIndex = buildVocabIndex([
+      makeVocab('桜', 'known'),
+      makeVocab('飲む', 'learning'),
+    ])
+    const revertedSpans = resolveMarkedVocabSpans(idx.plainText, tokens, revertedIndex)
+    applyGlobalVocabHighlights(doc, idx.segments, revertedSpans, revertedIndex, 'hide_known')
+    expect(rubiesAfter[2].classList.contains('rinneread-known')).toBe(false)
+    expect(rubiesAfter[2].classList.contains('rinneread-vocab-learning')).toBe(true)
+  })
+
   it('detects the transit bridge corridor between a hovered word and DictionaryPopover in horizontal and vertical modes', () => {
     const hAnchor = { top: 200, left: 300, bottom: 224, right: 360 }
     const belowPopover = { top: 234, left: 300, bottom: 520, right: 656 }

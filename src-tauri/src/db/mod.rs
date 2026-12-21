@@ -488,7 +488,6 @@ impl UserDb {
                     writing_mode = COALESCE(?3, writing_mode),
                     furigana_mode = COALESCE(?4, furigana_mode),
                     auto_furigana = COALESCE(?5, auto_furigana),
-                    theme = NULL,
                     font_family = NULL,
                     font_size_px = NULL,
                     line_height = NULL,
@@ -2618,7 +2617,7 @@ mod tests {
                 reset_appearance: Some(true),
             })
             .unwrap();
-        assert!(reset.theme.is_none());
+        assert_eq!(reset.theme.as_deref(), Some("paper"));
         assert!(reset.font_family.is_none());
         assert!(reset.font_size_px.is_none());
         assert!(reset.line_height.is_none());

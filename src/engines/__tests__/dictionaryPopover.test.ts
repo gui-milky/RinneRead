@@ -5,7 +5,13 @@ import {
   isPartialSelectionMatch,
   resolveVocabSaveTarget,
 } from '@/engines/dictionaryGrouping'
-import { computeDictionaryLayout, type Rect } from '@/engines/popoverPosition'
+import {
+  ANCHOR_GAP,
+  TOOLBAR_GAP,
+  computeDictionaryLayout,
+  computeDictionaryTypography,
+  type Rect,
+} from '@/engines/popoverPosition'
 import type { DictEntry, DictLookupResult, GlobalVocab } from '@/types/models'
 
 function rectsOverlap(a: Rect, b: Rect): boolean {
@@ -255,7 +261,10 @@ describe('computeDictionaryLayout', () => {
     })
 
     expect(layout.popover.placement).toBe('bottom')
+    expect(layout.popover.bottom).toBeUndefined()
+    expect(layout.popover.top - anchorRect.bottom).toBe(ANCHOR_GAP)
     expect(layout.toolbar.placement).toBe('top')
+    expect(anchorRect.top - (layout.toolbar.top + 40)).toBe(TOOLBAR_GAP)
 
     const popoverRect: Rect = {
       top: layout.popover.top,
@@ -276,7 +285,7 @@ describe('computeDictionaryLayout', () => {
   })
 
   it('flips dictionary above and toolbar below near the bottom edge in horizontal mode', () => {
-    const anchorRect: Rect = { top: 610, left: 320, bottom: 638, right: 400 }
+    const anchorRect: Rect = { top: 570, left: 320, bottom: 598, right: 400 }
     const layout = computeDictionaryLayout({
       anchorRect,
       canvasSize,
@@ -285,7 +294,9 @@ describe('computeDictionaryLayout', () => {
     })
 
     expect(layout.popover.placement).toBe('top')
+    expect(layout.popover.bottom).toBe(canvasSize.height - (anchorRect.top - ANCHOR_GAP))
     expect(layout.toolbar.placement).toBe('bottom')
+    expect(layout.toolbar.top - anchorRect.bottom).toBe(TOOLBAR_GAP)
 
     const popoverRect: Rect = {
       top: layout.popover.top,
@@ -303,6 +314,23 @@ describe('computeDictionaryLayout', () => {
     expect(rectsOverlap(popoverRect, anchorRect)).toBe(false)
     expect(rectsOverlap(toolbarRect, anchorRect)).toBe(false)
     expect(popoverRect.top).toBeGreaterThanOrEqual(12)
+    expect(toolbarRect.bottom).toBeLessThanOrEqual(canvasSize.height - 12)
+  })
+
+  it('stacks both toolbar and top-placed popover above the word when the word touches the very bottom edge', () => {
+    const anchorRect: Rect = { top: 650, left: 320, bottom: 678, right: 400 }
+    const layout = computeDictionaryLayout({
+      anchorRect,
+      canvasSize,
+      isVertical: false,
+      showToolbar: true,
+    })
+
+    expect(layout.popover.placement).toBe('top')
+    expect(layout.toolbar.placement).toBe('top')
+    expect(anchorRect.top - (layout.toolbar.top + 40)).toBe(TOOLBAR_GAP)
+    expect(layout.popover.bottom).toBe(canvasSize.height - (layout.toolbar.top - ANCHOR_GAP))
+    expect(layout.popover.top).toBeGreaterThanOrEqual(12)
   })
 
   it('places dictionary to the left of vertical text in the middle, flips right near the left edge, and aligns toolbar over dictionary', () => {
@@ -314,6 +342,7 @@ describe('computeDictionaryLayout', () => {
       showToolbar: true,
     })
     expect(middleLayout.popover.placement).toBe('left')
+    expect(middleLayout.popover.bottom).toBeUndefined()
     expect(middleLayout.popover.left + middleLayout.popover.width).toBeLessThanOrEqual(
       middleVerticalAnchor.left
     )
@@ -329,9 +358,49 @@ describe('computeDictionaryLayout', () => {
       showToolbar: true,
     })
     expect(edgeLayout.popover.placement).toBe('right')
+    expect(edgeLayout.popover.bottom).toBeUndefined()
     expect(edgeLayout.popover.left).toBeGreaterThanOrEqual(leftEdgeAnchor.right)
     expect(edgeLayout.toolbar.placement).toBe('top')
     expect(edgeLayout.toolbar.left).toBe(edgeLayout.popover.left)
     expect(edgeLayout.toolbar.top + 40).toBeLessThanOrEqual(edgeLayout.popover.top)
+  })
+})
+
+describe('computeDictionaryTypography', () => {
+  it('scales definitions, metadata, and popover dimensions proportionally from Reader font size with clamped bounds', () => {
+    const atDefault = computeDictionaryTypography(20)
+    expect(atDefault.definitionPx).toBe(15)
+    expect(atDefault.headwordPx).toBe(20)
+    expect(atDefault.readingPx).toBe(14)
+    expect(atDefault.metaPx).toBe(12)
+    expect(atDefault.badgePx).toBe(11)
+    expect(atDefault.popoverWidth).toBe(400)
+    expect(atDefault.popoverHeight).toBe(360)
+
+    const atSmall = computeDictionaryTypography(15)
+    expect(atSmall.definitionPx).toBe(14)
+    expect(atSmall.headwordPx).toBe(19)
+    expect(atSmall.popoverWidth).toBe(380)
+    expect(atSmall.popoverHeight).toBe(340)
+
+    const atMedium = computeDictionaryTypography(24)
+    expect(atMedium.definitionPx).toBe(18)
+    expect(atMedium.headwordPx).toBe(24)
+    expect(atMedium.readingPx).toBe(17)
+    expect(atMedium.popoverWidth).toBe(440)
+    expect(atMedium.popoverHeight).toBe(420)
+
+    const atMax = computeDictionaryTypography(30)
+    expect(atMax.definitionPx).toBe(20)
+    expect(atMax.headwordPx).toBe(26)
+    expect(atMax.readingPx).toBe(18)
+    expect(atMax.metaPx).toBe(14)
+    expect(atMax.badgePx).toBe(13)
+    expect(atMax.popoverWidth).toBe(440)
+    expect(atMax.popoverHeight).toBe(420)
+  })
+
+  it('falls back cleanly to default metrics for non-finite inputs', () => {
+    expect(computeDictionaryTypography(Number.NaN)).toEqual(computeDictionaryTypography(20))
   })
 })

@@ -221,6 +221,7 @@ class View {
     #column = true
     #size
     #layout = {}
+    #lastScrolledLayoutKey = null
     constructor({ container, onExpand }) {
         this.container = container
         this.onExpand = onExpand
@@ -289,8 +290,10 @@ class View {
         if (!layout) return
         this.#column = layout.flow !== 'scrolled'
         this.#layout = layout
-        if (this.#column) this.columnize(layout)
-        else this.scrolled(layout)
+        if (this.#column) {
+            this.#lastScrolledLayoutKey = null
+            this.columnize(layout)
+        } else this.scrolled(layout)
     }
     scrolled({ gap, columnWidth, marginTop = 0, marginBottom = 0, marginHorizontal }) {
         const vertical = this.#vertical
@@ -396,6 +399,7 @@ class View {
                 this.#overlayer.element.style[side] = `${expandedSize}px`
                 this.#overlayer.redraw()
             }
+            this.onExpand()
         } else {
             const side = this.#vertical ? 'width' : 'height'
             const otherSide = this.#vertical ? 'height' : 'width'
@@ -405,6 +409,9 @@ class View {
             const padding = this.#vertical
                 ? `0 ${marginHorizontal}px`
                 : `${marginTop}px 0 ${marginBottom}px 0`
+            const layoutKey = `${side}:${Math.round(expandedSize * 2) / 2}:${padding}`
+            const changed = layoutKey !== this.#lastScrolledLayoutKey
+            this.#lastScrolledLayoutKey = layoutKey
             this.#element.style.padding = padding
             this.#iframe.style[side] = `${expandedSize}px`
             this.#element.style[side] = `${expandedSize}px`
@@ -417,8 +424,8 @@ class View {
                 this.#overlayer.element.style[side] = `${expandedSize}px`
                 this.#overlayer.redraw()
             }
+            if (changed) this.onExpand()
         }
-        this.onExpand()
     }
     set overlayer(overlayer) {
         this.#overlayer = overlayer
@@ -658,7 +665,8 @@ export class Paginator extends HTMLElement {
         }
         this.#mediaQuery.addEventListener('change', this.#mediaQueryListener)
     }
-    attributeChangedCallback(name, _, value) {
+    attributeChangedCallback(name, oldValue, value) {
+        if (oldValue === value) return
         switch (name) {
             case 'flow':
                 this.render()

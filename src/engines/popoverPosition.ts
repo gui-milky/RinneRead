@@ -15,6 +15,7 @@ export type PopoverPlacement = 'bottom' | 'top' | 'left' | 'right'
 export interface DictionaryLayoutResult {
   popover: {
     top: number
+    bottom?: number
     left: number
     width: number
     maxHeight: number
@@ -28,12 +29,43 @@ export interface DictionaryLayoutResult {
 }
 
 const EDGE_PAD = 12
-const ANCHOR_GAP = 10
-const TOOLBAR_GAP = 8
+export const ANCHOR_GAP = 16
+export const TOOLBAR_GAP = 14
 
 function clamp(value: number, min: number, max: number): number {
   if (max < min) return min
   return Math.min(Math.max(value, min), max)
+}
+
+export interface DictionaryTypographyMetrics {
+  definitionPx: number
+  headwordPx: number
+  readingPx: number
+  metaPx: number
+  badgePx: number
+  popoverWidth: number
+  popoverHeight: number
+}
+
+/**
+ * Computes proportional, readable typography and container dimensions for
+ * DictionaryPopover scaled from the active Reader body font size.
+ */
+export function computeDictionaryTypography(
+  readerFontSizePx: number
+): DictionaryTypographyMetrics {
+  const safeReaderPx = Number.isFinite(readerFontSizePx) ? readerFontSizePx : 20
+  const definitionPx = clamp(Math.round(safeReaderPx * 0.75), 14, 20)
+  const scale = definitionPx / 15
+  return {
+    definitionPx,
+    headwordPx: clamp(Math.round(definitionPx * 1.35), 19, 26),
+    readingPx: clamp(Math.round(definitionPx * 0.92), 13, 18),
+    metaPx: clamp(Math.round(definitionPx * 0.8), 12, 14),
+    badgePx: clamp(Math.round(definitionPx * 0.74), 11, 13),
+    popoverWidth: clamp(Math.round(400 * scale), 380, 440),
+    popoverHeight: clamp(Math.round(360 * scale), 340, 420),
+  }
 }
 
 /**
@@ -51,7 +83,7 @@ export function computeDictionaryLayout(params: {
   const {
     anchorRect,
     canvasSize,
-    popoverSize = { width: 356, height: 320 },
+    popoverSize = { width: 400, height: 360 },
     toolbarSize = { width: 340, height: 40 },
     showToolbar = true,
     isVertical,
@@ -68,6 +100,7 @@ export function computeDictionaryLayout(params: {
     const spaceAbove = anchorRect.top - ANCHOR_GAP - EDGE_PAD
 
     let popoverTop: number
+    let popoverBottom: number | undefined
     let popoverMaxHeight: number
     let popoverPlacement: PopoverPlacement
     let toolbarTop: number
@@ -91,15 +124,34 @@ export function computeDictionaryLayout(params: {
       }
     } else {
       popoverPlacement = 'top'
-      popoverMaxHeight = Math.max(140, Math.min(popoverSize.height, spaceAbove))
-      popoverTop = Math.max(EDGE_PAD, anchorRect.top - ANCHOR_GAP - popoverMaxHeight)
-
-      toolbarPlacement = 'bottom'
-      toolbarTop = clamp(
-        anchorRect.bottom + TOOLBAR_GAP,
-        anchorRect.bottom + TOOLBAR_GAP,
-        Math.max(anchorRect.bottom + TOOLBAR_GAP, canvasH - EDGE_PAD - toolbarSize.height)
-      )
+      const canPlaceToolbarBelow =
+        !showToolbar || canvasH - anchorRect.bottom >= toolbarSize.height + TOOLBAR_GAP + EDGE_PAD
+      if (canPlaceToolbarBelow) {
+        toolbarPlacement = 'bottom'
+        toolbarTop = anchorRect.bottom + TOOLBAR_GAP
+        popoverMaxHeight = Math.max(140, Math.min(popoverSize.height, spaceAbove))
+        popoverBottom = clamp(
+          canvasH - (anchorRect.top - ANCHOR_GAP),
+          EDGE_PAD,
+          Math.max(EDGE_PAD, canvasH - EDGE_PAD - popoverMaxHeight)
+        )
+        popoverTop = canvasH - popoverBottom - popoverMaxHeight
+      } else {
+        toolbarPlacement = 'top'
+        toolbarTop = clamp(
+          anchorRect.top - toolbarSize.height - TOOLBAR_GAP,
+          EDGE_PAD,
+          Math.max(EDGE_PAD, canvasH - EDGE_PAD - toolbarSize.height)
+        )
+        const remainingAbove = Math.max(120, toolbarTop - ANCHOR_GAP - EDGE_PAD)
+        popoverMaxHeight = Math.min(popoverSize.height, remainingAbove)
+        popoverBottom = clamp(
+          canvasH - (toolbarTop - ANCHOR_GAP),
+          EDGE_PAD,
+          Math.max(EDGE_PAD, canvasH - EDGE_PAD - popoverMaxHeight)
+        )
+        popoverTop = canvasH - popoverBottom - popoverMaxHeight
+      }
     }
 
     const popoverLeft = clamp(
@@ -116,6 +168,7 @@ export function computeDictionaryLayout(params: {
     return {
       popover: {
         top: Math.round(popoverTop),
+        ...(popoverBottom !== undefined ? { bottom: Math.round(popoverBottom) } : {}),
         left: Math.round(popoverLeft),
         width: Math.round(basePopoverW),
         maxHeight: Math.round(popoverMaxHeight),

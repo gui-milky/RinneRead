@@ -8,7 +8,11 @@ import {
   resolvePageLemmaForGroup,
   resolveVocabSaveTarget,
 } from '@/engines/dictionaryGrouping'
-import { VOCAB_STATUS_ORDER, VOCAB_STATUS_STYLES } from '@/theme/appearance'
+import {
+  computeDictionaryTypography,
+  type DictionaryTypographyMetrics,
+} from '@/engines/popoverPosition'
+import { DEFAULT_APP_PREFERENCES, VOCAB_STATUS_ORDER, VOCAB_STATUS_STYLES } from '@/theme/appearance'
 import type { DictLookupResult, VocabStatus } from '@/types/models'
 
 interface DictionaryPopoverProps {
@@ -17,10 +21,12 @@ interface DictionaryPopoverProps {
   isExplicitSelection?: boolean
   position: {
     top: number
+    bottom?: number
     left: number
     width: number
     maxHeight: number
   }
+  typography?: DictionaryTypographyMetrics
   containerRef?: Ref<HTMLDivElement>
   onMouseEnter?: () => void
   onMouseLeave?: () => void
@@ -29,6 +35,10 @@ interface DictionaryPopoverProps {
   onClose: () => void
 }
 
+const DEFAULT_DICTIONARY_TYPOGRAPHY = computeDictionaryTypography(
+  DEFAULT_APP_PREFERENCES.fontSizePx
+)
+
 // Status button metadata comes from shared VOCAB_STATUS_STYLES in @/theme/appearance
 
 export function DictionaryPopover({
@@ -36,6 +46,7 @@ export function DictionaryPopover({
   loading,
   isExplicitSelection = false,
   position,
+  typography = DEFAULT_DICTIONARY_TYPOGRAPHY,
   containerRef,
   onMouseEnter,
   onMouseLeave,
@@ -176,7 +187,8 @@ export function DictionaryPopover({
       onBlurCapture={onBlurCapture}
       className="absolute z-40 flex flex-col overflow-hidden rounded-ui-card border shadow-2xl"
       style={{
-        top: `${position.top}px`,
+        top: position.bottom !== undefined ? undefined : `${position.top}px`,
+        bottom: position.bottom !== undefined ? `${position.bottom}px` : undefined,
         left: `${position.left}px`,
         width: `${position.width}px`,
         maxHeight: `${position.maxHeight}px`,
@@ -198,13 +210,18 @@ export function DictionaryPopover({
             {activeGroup ? (
               <>
                 <div className="flex items-baseline gap-2 flex-wrap">
-                  <span className="text-lg font-bold leading-tight">
+                  <span
+                    className="font-bold leading-tight"
+                    style={{ fontSize: `${typography.headwordPx}px` }}
+                  >
                     {activeGroup.expression}
                   </span>
                   {activeGroup.reading && activeGroup.reading !== activeGroup.expression && (
                     <span
-                      className="text-xs"
-                      style={{ color: 'var(--ink-secondary)' }}
+                      style={{
+                        color: 'var(--ink-secondary)',
+                        fontSize: `${typography.readingPx}px`,
+                      }}
                     >
                       【{activeGroup.reading}】
                     </span>
@@ -212,8 +229,11 @@ export function DictionaryPopover({
                 </div>
                 {activeGroup.deinflectionReasons.length > 0 && (
                   <div
-                    className="text-[11px] mt-0.5 flex items-center gap-1 flex-wrap"
-                    style={{ color: 'var(--ink-tertiary)' }}
+                    className="mt-0.5 flex items-center gap-1 flex-wrap"
+                    style={{
+                      color: 'var(--ink-tertiary)',
+                      fontSize: `${typography.metaPx}px`,
+                    }}
                   >
                     <span>{activeGroup.matchedSurface}</span>
                     <span>←</span>
@@ -223,20 +243,28 @@ export function DictionaryPopover({
               </>
             ) : fallbackVocab ? (
               <div className="flex items-baseline gap-2 flex-wrap">
-                <span className="text-lg font-bold leading-tight">
+                <span
+                  className="font-bold leading-tight"
+                  style={{ fontSize: `${typography.headwordPx}px` }}
+                >
                   {fallbackVocab.lemma}
                 </span>
                 {fallbackVocab.reading && fallbackVocab.reading !== fallbackVocab.lemma && (
                   <span
-                    className="text-xs"
-                    style={{ color: 'var(--ink-secondary)' }}
+                    style={{
+                      color: 'var(--ink-secondary)',
+                      fontSize: `${typography.readingPx}px`,
+                    }}
                   >
                     【{fallbackVocab.reading}】
                   </span>
                 )}
               </div>
             ) : (
-              <div className="text-sm font-semibold">
+              <div
+                className="font-semibold"
+                style={{ fontSize: `${typography.definitionPx}px` }}
+              >
                 {lookup?.query ? `「${lookup.query}」` : 'Dictionary'}
               </div>
             )}
@@ -269,56 +297,35 @@ export function DictionaryPopover({
           </div>
         </div>
 
-        {/* Source Dictionary Pills & Homophone Switcher (all inside one box) */}
-        {activeGroup && (activeGroup.dictionaries.length > 0 || groupedWords.length > 1) && (
-          <div className="flex flex-col gap-1.5">
-            {groupedWords.length > 1 && (
-              <div className="flex items-center gap-1 flex-wrap">
-                {groupedWords.map((group, idx) => {
-                  const selected = idx === activeGroupIndex
-                  return (
-                    <button
-                      key={group.key}
-                      type="button"
-                      onClick={() => setActiveGroupIndex(idx)}
-                      className="px-2 py-0.5 rounded-full text-[11px] border cursor-pointer transition-colors"
-                      style={{
-                        backgroundColor: selected
-                          ? 'var(--accent-soft)'
-                          : 'var(--bg-surface)',
-                        borderColor: selected
-                          ? 'var(--accent)'
-                          : 'var(--border-subtle)',
-                        color: selected
-                          ? 'var(--accent-deep)'
-                          : 'var(--ink-secondary)',
-                      }}
-                    >
-                      {group.expression}
-                      {group.reading !== group.expression ? ` (${group.reading})` : ''}
-                    </button>
-                  )
-                })}
-              </div>
-            )}
-
-            {activeGroup.dictionaries.length > 0 && (
-              <div className="flex items-center gap-1 flex-wrap">
-                {activeGroup.dictionaries.map((title) => (
-                  <span
-                    key={title}
-                    className="text-[10px] px-1.5 py-0.5 rounded border"
-                    style={{
-                      backgroundColor: 'var(--bg-surface)',
-                      borderColor: 'var(--border-subtle)',
-                      color: 'var(--ink-tertiary)',
-                    }}
-                  >
-                    {title}
-                  </span>
-                ))}
-              </div>
-            )}
+        {/* Homophone Switcher (all inside one box) */}
+        {activeGroup && groupedWords.length > 1 && (
+          <div className="flex items-center gap-1 flex-wrap">
+            {groupedWords.map((group, idx) => {
+              const selected = idx === activeGroupIndex
+              return (
+                <button
+                  key={group.key}
+                  type="button"
+                  onClick={() => setActiveGroupIndex(idx)}
+                  className="px-2 py-0.5 rounded-full border cursor-pointer transition-colors"
+                  style={{
+                    fontSize: `${typography.metaPx}px`,
+                    backgroundColor: selected
+                      ? 'var(--accent-soft)'
+                      : 'var(--bg-surface)',
+                    borderColor: selected
+                      ? 'var(--accent)'
+                      : 'var(--border-subtle)',
+                    color: selected
+                      ? 'var(--accent-deep)'
+                      : 'var(--ink-secondary)',
+                  }}
+                >
+                  {group.expression}
+                  {group.reading !== group.expression ? ` (${group.reading})` : ''}
+                </button>
+              )
+            })}
           </div>
         )}
 
@@ -341,8 +348,9 @@ export function DictionaryPopover({
               onChange={(e) => setManualQuery(e.target.value)}
               placeholder="Look up Japanese word or conjugation…"
               autoFocus={searchOpen}
-              className="w-full pl-8 pr-2.5 py-1 rounded-ui-control text-xs border outline-none"
+              className="w-full pl-8 pr-2.5 py-1.5 rounded-ui-control border outline-none"
               style={{
+                fontSize: `${typography.metaPx}px`,
                 backgroundColor: 'var(--bg-surface)',
                 borderColor: 'var(--border-subtle)',
                 color: 'var(--ink-primary)',
@@ -355,15 +363,22 @@ export function DictionaryPopover({
       {/* Scrollable Combined Definitions Body */}
       <div className="flex-1 min-h-0 overflow-y-auto px-panel py-3 space-y-group">
         {loading ? (
-          <div className="py-6 text-center text-xs" style={{ color: 'var(--ink-tertiary)' }}>
+          <div
+            className="py-6 text-center"
+            style={{
+              color: 'var(--ink-tertiary)',
+              fontSize: `${typography.metaPx}px`,
+            }}
+          >
             Searching offline dictionaries…
           </div>
         ) : !activeGroup && fallbackVocab ? (
           <div className="space-y-group">
             {fallbackVocab.customNote.trim() && !noteOpen && (
               <div
-                className="rounded-ui-control px-2.5 py-2 text-xs leading-relaxed border-l-3"
+                className="rounded-ui-control px-3 py-2 leading-relaxed border-l-3"
                 style={{
+                  fontSize: `${typography.definitionPx}px`,
                   backgroundColor: 'var(--accent-soft)',
                   borderLeftColor: 'var(--accent)',
                   color: 'var(--ink-primary)',
@@ -373,23 +388,44 @@ export function DictionaryPopover({
               </div>
             )}
             {fallbackVocab.glossSummary.trim() ? (
-              <p className="text-xs leading-relaxed" style={{ color: 'var(--ink-primary)' }}>
+              <p
+                className="leading-relaxed"
+                style={{
+                  color: 'var(--ink-primary)',
+                  fontSize: `${typography.definitionPx}px`,
+                }}
+              >
                 {fallbackVocab.glossSummary}
               </p>
             ) : !fallbackVocab.customNote.trim() ? (
-              <p className="text-xs leading-relaxed" style={{ color: 'var(--ink-tertiary)' }}>
+              <p
+                className="leading-relaxed"
+                style={{
+                  color: 'var(--ink-tertiary)',
+                  fontSize: `${typography.metaPx}px`,
+                }}
+              >
                 Saved in Vocabulary (no entry in enabled dictionaries).
               </p>
             ) : null}
           </div>
         ) : !activeGroup ? (
           <div className="py-5 text-center space-y-2">
-            <div className="text-xs font-medium">
+            <div
+              className="font-medium"
+              style={{ fontSize: `${typography.definitionPx}px` }}
+            >
               {lookup?.query
                 ? `No entry found for 「${lookup.query}」`
                 : 'Select or Shift + Hover any word'}
             </div>
-            <p className="text-[11px] leading-relaxed" style={{ color: 'var(--ink-tertiary)' }}>
+            <p
+              className="leading-relaxed"
+              style={{
+                color: 'var(--ink-tertiary)',
+                fontSize: `${typography.metaPx}px`,
+              }}
+            >
               Download the offline Japanese–English dictionary in Settings → Vocabulary.
             </p>
           </div>
@@ -397,8 +433,9 @@ export function DictionaryPopover({
           <>
             {existingVocab?.customNote.trim() && !noteOpen && (
               <div
-                className="rounded-ui-control px-2.5 py-2 text-xs leading-relaxed border-l-3"
+                className="rounded-ui-control px-3 py-2 leading-relaxed border-l-3"
                 style={{
+                  fontSize: `${typography.definitionPx}px`,
                   backgroundColor: 'var(--accent-soft)',
                   borderLeftColor: 'var(--accent)',
                   color: 'var(--ink-primary)',
@@ -413,8 +450,9 @@ export function DictionaryPopover({
                 {activeGroup.tags.slice(0, 8).map((tag) => (
                   <span
                     key={tag}
-                    className="text-[10px] px-1.5 py-0.5 rounded border"
+                    className="px-1.5 py-0.5 rounded border"
                     style={{
+                      fontSize: `${typography.badgePx}px`,
                       backgroundColor: 'var(--bg-elevated)',
                       borderColor: 'var(--border-subtle)',
                       color: 'var(--ink-tertiary)',
@@ -426,7 +464,10 @@ export function DictionaryPopover({
               </div>
             )}
 
-            <ol className="list-decimal list-outside pl-4 space-y-1 text-xs leading-relaxed">
+            <ol
+              className="list-decimal list-outside pl-5 space-y-1.5 leading-relaxed"
+              style={{ fontSize: `${typography.definitionPx}px` }}
+            >
               {activeGroup.definitions.map((def, idx) => (
                 <li key={idx} style={{ color: 'var(--ink-primary)' }}>
                   {def}
@@ -451,8 +492,9 @@ export function DictionaryPopover({
               <button
                 type="button"
                 onClick={() => setSaveTargetMode('selection')}
-                className="px-2 py-0.5 rounded-full text-[11px] border cursor-pointer transition-colors"
+                className="px-2 py-0.5 rounded-full border cursor-pointer transition-colors"
                 style={{
+                  fontSize: `${typography.metaPx}px`,
                   backgroundColor:
                     saveTargetMode === 'selection' ? 'var(--accent-soft)' : 'var(--bg-surface)',
                   borderColor:
@@ -466,8 +508,9 @@ export function DictionaryPopover({
               <button
                 type="button"
                 onClick={() => setSaveTargetMode('dictionary')}
-                className="px-2 py-0.5 rounded-full text-[11px] border cursor-pointer transition-colors"
+                className="px-2 py-0.5 rounded-full border cursor-pointer transition-colors"
                 style={{
+                  fontSize: `${typography.metaPx}px`,
                   backgroundColor:
                     saveTargetMode === 'dictionary' ? 'var(--accent-soft)' : 'var(--bg-surface)',
                   borderColor:
@@ -491,8 +534,9 @@ export function DictionaryPopover({
                     key={st.id}
                     type="button"
                     onClick={() => handleSaveGlobalVocab(st.id)}
-                    className="py-1 rounded-ui-control text-[11px] font-medium border transition-colors cursor-pointer"
+                    className="py-1 rounded-ui-control font-medium border transition-colors cursor-pointer"
                     style={{
+                      fontSize: `${typography.metaPx}px`,
                       backgroundColor: active ? st.bg : 'transparent',
                       borderColor: active ? st.border : 'var(--border-subtle)',
                       color: active ? st.text : 'var(--ink-secondary)',
@@ -509,8 +553,9 @@ export function DictionaryPopover({
               onClick={() => setNoteOpen((v) => !v)}
               title="Add or edit personal vocabulary note"
               aria-label="Toggle vocabulary note"
-              className="px-2 py-1 rounded-ui-control text-[11px] font-medium border flex items-center gap-1 cursor-pointer shrink-0"
+              className="px-2 py-1 rounded-ui-control font-medium border flex items-center gap-1 cursor-pointer shrink-0"
               style={{
+                fontSize: `${typography.metaPx}px`,
                 backgroundColor:
                   noteOpen || existingVocab?.customNote
                     ? 'var(--accent-soft)'
@@ -525,7 +570,7 @@ export function DictionaryPopover({
                     : 'var(--ink-secondary)',
               }}
             >
-              <StickyNote className="w-3 h-3" />
+              <StickyNote className="w-3.5 h-3.5" />
               <span>Note</span>
             </button>
           </div>
@@ -537,8 +582,9 @@ export function DictionaryPopover({
                 value={vocabNote}
                 onChange={(e) => setVocabNote(e.target.value)}
                 placeholder="Personal note for this word across all books…"
-                className="w-full p-2 rounded-ui-control text-xs border outline-none resize-y"
+                className="w-full p-2 rounded-ui-control border outline-none resize-y"
                 style={{
+                  fontSize: `${typography.metaPx}px`,
                   backgroundColor: 'var(--bg-surface)',
                   borderColor: 'var(--border-subtle)',
                   color: 'var(--ink-primary)',
@@ -547,8 +593,9 @@ export function DictionaryPopover({
               <button
                 type="button"
                 onClick={() => handleSaveGlobalVocab()}
-                className="w-full py-1.5 rounded-ui-control text-xs font-medium flex items-center justify-center gap-1.5 border cursor-pointer hover:opacity-90"
+                className="w-full py-1.5 rounded-ui-control font-medium flex items-center justify-center gap-1.5 border cursor-pointer hover:opacity-90"
                 style={{
+                  fontSize: `${typography.metaPx}px`,
                   backgroundColor: 'var(--accent-soft)',
                   borderColor: 'var(--accent)',
                   color: 'var(--accent-deep)',

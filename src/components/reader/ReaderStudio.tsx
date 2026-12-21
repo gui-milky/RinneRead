@@ -6,6 +6,7 @@ import {
   ChevronLeft,
   ChevronRight,
   CircleX,
+  Palette,
   PanelRight,
   List,
   SlidersHorizontal,
@@ -55,7 +56,10 @@ import {
   type SimpleRect,
   type TextSegment,
 } from '@/engines/highlightLayer'
-import { computeDictionaryLayout } from '@/engines/popoverPosition'
+import {
+  computeDictionaryLayout,
+  computeDictionaryTypography,
+} from '@/engines/popoverPosition'
 import {
   getNextSearchIndex,
   getPrevSearchIndex,
@@ -84,7 +88,8 @@ import { BookmarkPopover } from './BookmarkPopover'
 import { BookmarksPanel } from './BookmarksPanel'
 import { ImageLightbox } from './ImageLightbox'
 import { SelectionToolbar } from './SelectionToolbar'
-import { NOTE_COLORS, THEME_LIST } from '@/theme/appearance'
+import { ThemePopover } from './ThemePopover'
+import { DEFAULT_APP_PREFERENCES, NOTE_COLORS } from '@/theme/appearance'
 import type {
   ActiveSelection,
   FuriganaMode,
@@ -210,12 +215,12 @@ export function ReaderStudio() {
   )
 
   const toggleReaderMenu = useCallback(() => {
-    setBookmarkPopoverOpen(false)
+    setActiveTopPopover('none')
     setActiveRightDrawer((drawer) => (drawer === 'menu' ? 'none' : 'menu'))
   }, [])
 
   const toggleSearchDrawer = useCallback(() => {
-    setBookmarkPopoverOpen(false)
+    setActiveTopPopover('none')
     setActiveRightDrawer((drawer) => (drawer === 'search' ? 'none' : 'search'))
   }, [])
 
@@ -253,7 +258,7 @@ export function ReaderStudio() {
   const bookmarkFlashCleanupRef = useRef<(() => void) | null>(null)
   const [fraction, setFraction] = useState<number>(0)
   const [menuTab, setMenuTab] = useState<'toc' | 'bookmarks' | 'typography' | 'names'>('toc')
-  const [bookmarkPopoverOpen, setBookmarkPopoverOpen] = useState(false)
+  const [activeTopPopover, setActiveTopPopover] = useState<'none' | 'theme' | 'bookmark'>('none')
   const [canvasSize, setCanvasSize] = useState<{ width: number; height: number }>({
     width: 960,
     height: 640,
@@ -417,8 +422,8 @@ export function ReaderStudio() {
   const onEscapeDismiss = useEffectEvent(() => {
     if (inspectedImageRef.current) {
       closeInspectedImage()
-    } else if (bookmarkPopoverOpen) {
-      setBookmarkPopoverOpen(false)
+    } else if (activeTopPopover !== 'none') {
+      setActiveTopPopover('none')
     } else if (dictPopoverAnchor) {
       closeAllDictionary(true)
     } else if (activeSelection) {
@@ -433,7 +438,7 @@ export function ReaderStudio() {
     if (inspectedImageRef.current) return
     if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === 'f') {
       e.preventDefault()
-      setBookmarkPopoverOpen(false)
+      setActiveTopPopover('none')
       setActiveRightDrawer('search')
       window.setTimeout(() => searchInputRef.current?.focus(), 0)
       return
@@ -543,49 +548,31 @@ export function ReaderStudio() {
     })
     view.renderer.setStyles?.(css)
     if (!view.isFixedLayout) {
-      view.renderer.setAttribute('flow', app.flow)
-      view.renderer.setAttribute('max-inline-size', '780px')
-      view.renderer.setAttribute('gap', '6%')
-      view.renderer.setAttribute('margin', `${Math.max(app.marginTopPx, app.marginBottomPx)}px`)
-      view.renderer.setAttribute('margin-top', `${app.marginTopPx}px`)
-      view.renderer.setAttribute('margin-bottom', `${app.marginBottomPx}px`)
-      view.renderer.setAttribute('margin-horizontal', `${app.marginHorizontalPx}px`)
+      const setAttrIfChanged = (name: string, value: string) => {
+        if (view.renderer.getAttribute(name) !== value) {
+          view.renderer.setAttribute(name, value)
+        }
+      }
+      setAttrIfChanged('flow', app.flow)
+      setAttrIfChanged('max-inline-size', '780px')
+      setAttrIfChanged('gap', '6%')
+      setAttrIfChanged('margin', `${Math.max(app.marginTopPx, app.marginBottomPx)}px`)
+      setAttrIfChanged('margin-top', `${app.marginTopPx}px`)
+      setAttrIfChanged('margin-bottom', `${app.marginBottomPx}px`)
+      setAttrIfChanged('margin-horizontal', `${app.marginHorizontalPx}px`)
     }
   }, [])
 
-  // Re-apply CSS styles & Global Vocab highlights whenever typography, furigana, or vocab changes
+  // Re-apply CSS styles & layout attributes whenever visual/layout appearance changes
   useEffect(() => {
     applyStylesToRenderer()
-    const book = activeBookRef.current
-    if (!book) return
+    if (!activeBookRef.current) return
     const forceLtr = Boolean(appearanceRef.current?.forceLtr)
     for (const ch of loadedChaptersRef.current.values()) {
       normalizeHangingIndents(ch.doc, forceLtr)
-      applyAutoFurigana(
-        ch.doc,
-        ch.tokens,
-        book.autoFurigana,
-        vocabIndex,
-        book.furiganaMode,
-        readingOverridesRef.current
-      )
-      const freshIndex = extractChapterTextIndex(ch.doc)
-      ch.plainText = freshIndex.plainText
-      ch.segments = freshIndex.segments
-      ch.markedSpans = resolveMarkedVocabSpans(ch.plainText, ch.tokens, vocabIndex)
-      applyGlobalVocabHighlights(ch.doc, ch.segments, ch.markedSpans, vocabIndex, book.furiganaMode)
-    }
-    if (hoveredDocRef.current && activeVocabHoverLemmaRef.current) {
-      const updated = lookupVocabForForm(vocabIndex, activeVocabHoverLemmaRef.current, undefined, true)
-      if (!updated) {
-        clearVocabHoverHighlight()
-        setMarkedVocabCursor(null, false)
-      }
     }
   }, [
     applyStylesToRenderer,
-    clearVocabHoverHighlight,
-    setMarkedVocabCursor,
     appearance?.theme,
     appearance?.fontFamily,
     appearance?.fontSizePx,
@@ -598,9 +585,51 @@ export function ReaderStudio() {
     appearance?.forceLtr,
     appearance?.forceVertical,
     appearance?.furiganaMode,
-    appearance?.autoFurigana,
-    vocabIndex,
   ])
+
+  // Inject or remove dynamic Auto-Furigana <ruby> nodes only when autoFurigana changes
+  useEffect(() => {
+    const book = activeBookRef.current
+    if (!book) return
+    for (const ch of loadedChaptersRef.current.values()) {
+      applyAutoFurigana(
+        ch.doc,
+        ch.tokens,
+        book.autoFurigana,
+        vocabIndexRef.current,
+        book.furiganaMode,
+        readingOverridesRef.current
+      )
+      const freshIndex = extractChapterTextIndex(ch.doc)
+      ch.plainText = freshIndex.plainText
+      ch.segments = freshIndex.segments
+      ch.markedSpans = resolveMarkedVocabSpans(ch.plainText, ch.tokens, vocabIndexRef.current)
+      applyGlobalVocabHighlights(
+        ch.doc,
+        ch.segments,
+        ch.markedSpans,
+        vocabIndexRef.current,
+        book.furiganaMode
+      )
+    }
+  }, [appearance?.autoFurigana])
+
+  // Repaint Global Vocab highlights & known-furigana classes in place without touching layout or DOM nodes
+  useEffect(() => {
+    const book = activeBookRef.current
+    if (!book) return
+    for (const ch of loadedChaptersRef.current.values()) {
+      ch.markedSpans = resolveMarkedVocabSpans(ch.plainText, ch.tokens, vocabIndex)
+      applyGlobalVocabHighlights(ch.doc, ch.segments, ch.markedSpans, vocabIndex, book.furiganaMode)
+    }
+    if (hoveredDocRef.current && activeVocabHoverLemmaRef.current) {
+      const updated = lookupVocabForForm(vocabIndex, activeVocabHoverLemmaRef.current, undefined, true)
+      if (!updated) {
+        clearVocabHoverHighlight()
+        setMarkedVocabCursor(null, false)
+      }
+    }
+  }, [clearVocabHoverHighlight, setMarkedVocabCursor, appearance?.furiganaMode, vocabIndex])
 
   // Re-tokenize already-loaded chapters if bundled Vibrato finishes loading after cold start
   useEffect(() => {
@@ -718,7 +747,7 @@ export function ReaderStudio() {
   // Draw saved Note highlights whenever bookNotes changes
   useEffect(() => {
     const view = viewRef.current
-    if (!view || !activeBook) return
+    if (!view || !activeBook?.bookHash) return
     for (const note of bookNotes) {
       view
         .addAnnotation({
@@ -728,7 +757,7 @@ export function ReaderStudio() {
         })
         .catch(() => {})
     }
-  }, [bookNotes, activeBook])
+  }, [bookNotes, activeBook?.bookHash])
 
   // Handle jump-to-CFI from Notes Grid Hub
   useEffect(() => {
@@ -837,7 +866,7 @@ export function ReaderStudio() {
       let lastMouseDown: { x: number; y: number } | null = null
       doc.addEventListener('mousedown', (ev: MouseEvent) => {
         lastMouseDown = { x: ev.clientX, y: ev.clientY }
-        setBookmarkPopoverOpen(false)
+        setActiveTopPopover('none')
         setMarkedVocabCursor(null, false)
         window.clearTimeout(vocabHoverOpenTimerRef.current)
         vocabHoverOpenTimerRef.current = undefined
@@ -872,7 +901,7 @@ export function ReaderStudio() {
         if (!resolved) return
 
         ev.preventDefault()
-        setBookmarkPopoverOpen(false)
+        setActiveTopPopover('none')
         setActiveSelection(null)
         closeAllDictionary(false)
         openInspectedImage(resolved)
@@ -1143,7 +1172,7 @@ export function ReaderStudio() {
       setCurrentChapterLabel(label)
       setCurrentPageCfi(typeof detail.cfi === 'string' ? detail.cfi : null)
       currentPageRangeRef.current = detail.range ?? null
-      setBookmarkPopoverOpen(false)
+      setActiveTopPopover('none')
       setActiveSelection(null)
       closeInspectedImage()
       closeAllDictionary(false)
@@ -1322,7 +1351,7 @@ export function ReaderStudio() {
     bookmarkFlashCleanupRef.current?.()
     bookmarkFlashCleanupRef.current = null
     closeInspectedImage()
-    setBookmarkPopoverOpen(false)
+    setActiveTopPopover('none')
   }, [activeBook?.bookHash, cancelInFlightSearch, closeInspectedImage])
 
   // Focus search input when opening the Search sidebar
@@ -1527,7 +1556,7 @@ export function ReaderStudio() {
   }, [])
 
   const openBookmarksSidebar = useCallback(() => {
-    setBookmarkPopoverOpen(false)
+    setActiveTopPopover('none')
     setMenuTab('bookmarks')
     setActiveRightDrawer('menu')
   }, [])
@@ -1570,10 +1599,18 @@ export function ReaderStudio() {
     Boolean(appearance?.writingMode === 'vertical') ||
     Boolean(popoverAnchor && popoverAnchor.bottom - popoverAnchor.top > (popoverAnchor.right - popoverAnchor.left) * 1.4)
 
+  const dictTypography = computeDictionaryTypography(
+    appearance?.fontSizePx ?? DEFAULT_APP_PREFERENCES.fontSizePx
+  )
+
   const floatingLayout = popoverAnchor
     ? computeDictionaryLayout({
         anchorRect: popoverAnchor,
         canvasSize,
+        popoverSize: {
+          width: dictTypography.popoverWidth,
+          height: dictTypography.popoverHeight,
+        },
         toolbarSize: { width: 290, height: 38 },
         showToolbar: Boolean(activeSelection),
         isVertical: isVerticalText,
@@ -1610,32 +1647,54 @@ export function ReaderStudio() {
           </span>
 
           <div className="flex items-center gap-2.5 justify-end">
-            <span className="text-[11px] tabular-nums" style={{ color: 'var(--ink-tertiary)' }}>
-              {Math.round(fraction * 100)}%
-            </span>
+            <button
+              type="button"
+              data-theme-trigger="true"
+              onClick={() =>
+                setActiveTopPopover((popover) => (popover === 'theme' ? 'none' : 'theme'))
+              }
+              title="Theme"
+              aria-label="Theme"
+              aria-expanded={activeTopPopover === 'theme'}
+              className="relative p-1.5 rounded-md flex items-center justify-center border cursor-pointer shrink-0"
+              style={{
+                backgroundColor:
+                  activeTopPopover === 'theme' ? 'var(--accent-soft)' : 'transparent',
+                borderColor:
+                  activeTopPopover === 'theme' ? 'var(--accent)' : 'var(--border-subtle)',
+                color:
+                  activeTopPopover === 'theme'
+                    ? 'var(--accent-deep)'
+                    : 'var(--ink-secondary)',
+              }}
+            >
+              <Palette className="w-3.5 h-3.5" />
+            </button>
             <button
               type="button"
               data-bookmark-trigger="true"
-              onClick={() => setBookmarkPopoverOpen((open) => !open)}
+              onClick={() =>
+                setActiveTopPopover((popover) => (popover === 'bookmark' ? 'none' : 'bookmark'))
+              }
               title={
                 bookmarksOnCurrentPage.length > 0
                   ? 'Manage page bookmark'
                   : 'Bookmark this page'
               }
               aria-label="Bookmark"
-              aria-expanded={bookmarkPopoverOpen}
+              aria-expanded={activeTopPopover === 'bookmark'}
               className="relative p-1.5 rounded-md flex items-center justify-center border cursor-pointer shrink-0"
               style={{
                 backgroundColor:
-                  bookmarkPopoverOpen || bookmarksOnCurrentPage.length > 0
+                  activeTopPopover === 'bookmark' || bookmarksOnCurrentPage.length > 0
                     ? 'var(--accent-soft)'
                     : 'transparent',
                 borderColor:
-                  bookmarkPopoverOpen || bookmarksOnCurrentPage.length > 0
+                  activeTopPopover === 'bookmark' || bookmarksOnCurrentPage.length > 0
                     ? 'var(--accent)'
                     : 'var(--border-subtle)',
                 color:
-                  bookmarkPopoverOpen || bookmarksOnCurrentPage.length > 0
+                  activeTopPopover === 'bookmark' || bookmarksOnCurrentPage.length > 0
                     ? 'var(--accent-deep)'
                     : 'var(--ink-secondary)',
               }}
@@ -1725,8 +1784,17 @@ export function ReaderStudio() {
             </button>
           )}
 
+          {/* Quick Theme Popover anchored beneath top-bar Theme button */}
+          {activeTopPopover === 'theme' && appearance && (
+            <ThemePopover
+              activeTheme={appearance.theme}
+              onSelectTheme={setBookTheme}
+              onClose={() => setActiveTopPopover('none')}
+            />
+          )}
+
           {/* Quick Bookmark Popover anchored beneath top-bar Bookmark button */}
-          {bookmarkPopoverOpen && (
+          {activeTopPopover === 'bookmark' && (
             <BookmarkPopover
               chapterTitle={currentChapterLabel || null}
               progress={fraction}
@@ -1740,7 +1808,7 @@ export function ReaderStudio() {
               }}
               onDeleteBookmark={deleteBookmark}
               onOpenBookmarksTab={openBookmarksSidebar}
-              onClose={() => setBookmarkPopoverOpen(false)}
+              onClose={() => setActiveTopPopover('none')}
             />
           )}
 
@@ -1810,6 +1878,7 @@ export function ReaderStudio() {
               selection={activeSelection}
               bookHash={activeBook.bookHash}
               position={floatingLayout?.toolbar}
+              popoverPosition={floatingLayout?.popover}
               dictionaryOpen={Boolean(dictPopoverAnchor)}
               onSearch={handleSearchFromSelection}
               onLookup={(txt) => {
@@ -1853,6 +1922,7 @@ export function ReaderStudio() {
               loading={dictLoading}
               isExplicitSelection={lookupFromSelection}
               position={floatingLayout.popover}
+              typography={dictTypography}
               onMouseEnter={() => {
                 pointerInPopoverRef.current = true
                 window.clearTimeout(vocabHoverCloseTimerRef.current)
@@ -2032,38 +2102,6 @@ export function ReaderStudio() {
                               }}
                             >
                               {m.label}
-                            </button>
-                          )
-                        })}
-                      </div>
-                    </div>
-
-                    {/* Theme */}
-                    <div className="space-y-field">
-                      <span className="font-semibold block">Theme</span>
-                      <div className="grid grid-cols-3 gap-1.5">
-                        {THEME_LIST.map((t) => {
-                          const active = appearance.theme === t.id
-                          return (
-                            <button
-                              key={t.id}
-                              type="button"
-                              onClick={() => setBookTheme(t.id)}
-                              className="py-1.5 px-2 rounded-ui-control text-[11px] font-medium border flex items-center justify-center gap-1.5 cursor-pointer"
-                              style={{
-                                backgroundColor: active ? 'var(--accent-soft)' : 'var(--bg-elevated)',
-                                borderColor: active ? 'var(--accent)' : 'var(--border-subtle)',
-                                color: active ? 'var(--accent-deep)' : 'var(--ink-secondary)',
-                              }}
-                            >
-                              <span
-                                className="w-2.5 h-2.5 rounded-full border shrink-0"
-                                style={{
-                                  backgroundColor: t.ui.canvas,
-                                  borderColor: t.ui.inkPrimary,
-                                }}
-                              />
-                              <span>{t.label}</span>
                             </button>
                           )
                         })}
@@ -2476,8 +2514,14 @@ export function ReaderStudio() {
                 setFraction(frac)
                 viewRef.current?.goToFraction(frac)
               }}
-              className="w-full cursor-pointer"
+              className="flex-1 min-w-0 cursor-pointer"
             />
+            <span
+              className="text-[11px] tabular-nums shrink-0 min-w-[3.5ch] text-right"
+              style={{ color: 'var(--ink-tertiary)' }}
+            >
+              {Math.round(fraction * 100)}%
+            </span>
           </div>
 
           <button

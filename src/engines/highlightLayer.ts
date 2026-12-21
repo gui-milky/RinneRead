@@ -854,6 +854,7 @@ export function applyGlobalVocabHighlights(
   // and clear any previous vocabulary highlight classes before repainting.
   const rubies = doc.body?.querySelectorAll('ruby') ?? []
   for (const ruby of rubies) {
+    const isOverride = ruby.getAttribute('data-rinneread-override') === '1'
     const clone = ruby.cloneNode(true) as HTMLElement
     const rtText = Array.from(clone.querySelectorAll('rt'))
       .map((el) => el.textContent ?? '')
@@ -861,8 +862,11 @@ export function applyGlobalVocabHighlights(
       .trim()
     clone.querySelectorAll('rt, rp').forEach((el) => el.remove())
     const base = (clone.textContent ?? '').trim()
-    const entry = lookupVocabForForm(vocabIndex, base, rtText || undefined, false)
-    if (furiganaMode === 'hide_known' && entry?.status === 'known') {
+    const autoLemma = ruby.getAttribute('data-rinneread-lemma')
+    const entry =
+      lookupVocabForForm(vocabIndex, base, rtText || undefined, false) ??
+      (autoLemma ? lookupVocabForForm(vocabIndex, autoLemma, rtText || undefined, false) : null)
+    if (!isOverride && furiganaMode === 'hide_known' && entry?.status === 'known') {
       ruby.classList.add('rinneread-known')
     } else {
       ruby.classList.remove('rinneread-known')
@@ -928,6 +932,7 @@ interface RubyInjectionItem {
   localStart: number
   localEnd: number
   reading: string
+  lemma?: string
   isKnown: boolean
   isOverride: boolean
 }
@@ -1027,6 +1032,7 @@ export function applyAutoFurigana(
             localStart,
             localEnd,
             reading: tok.reading,
+            lemma: tok.lemma,
             isKnown: furiganaMode === 'hide_known' && vocab?.status === 'known',
             isOverride: false,
           })
@@ -1048,15 +1054,18 @@ export function applyAutoFurigana(
       if (item.localStart > cursor) {
         frag.appendChild(doc.createTextNode(raw.slice(cursor, item.localStart)))
       }
+      const surface = raw.slice(item.localStart, item.localEnd)
       const ruby = doc.createElement('ruby')
       ruby.setAttribute('data-rinneread-auto', '1')
       if (item.isOverride) {
         ruby.setAttribute('data-rinneread-override', '1')
+      } else if (item.lemma && item.lemma !== surface) {
+        ruby.setAttribute('data-rinneread-lemma', item.lemma)
       }
       if (item.isKnown) {
         ruby.classList.add('rinneread-known')
       }
-      ruby.appendChild(doc.createTextNode(raw.slice(item.localStart, item.localEnd)))
+      ruby.appendChild(doc.createTextNode(surface))
       const rt = doc.createElement('rt')
       rt.textContent = item.reading
       ruby.appendChild(rt)
