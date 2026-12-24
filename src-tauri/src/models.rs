@@ -150,6 +150,14 @@ pub struct GlobalVocab {
     pub gloss_summary: String,
     #[serde(default)]
     pub surface_forms: Vec<String>,
+    #[serde(default)]
+    pub context_sentence: String,
+    #[serde(default)]
+    pub context_surface: String,
+    pub book_hash: Option<String>,
+    pub book_title: Option<String>,
+    pub chapter_title: Option<String>,
+    pub cfi_range: Option<String>,
     pub encounter_count: i64,
     pub created_at: i64,
     pub updated_at: i64,
@@ -165,6 +173,18 @@ pub struct UpsertVocabInput {
     pub gloss_summary: String,
     #[serde(default)]
     pub surface_forms: Vec<String>,
+    #[serde(default)]
+    pub context_sentence: Option<String>,
+    #[serde(default)]
+    pub context_surface: Option<String>,
+    #[serde(default)]
+    pub book_hash: Option<String>,
+    #[serde(default)]
+    pub chapter_title: Option<String>,
+    #[serde(default)]
+    pub cfi_range: Option<String>,
+    #[serde(default)]
+    pub replace_context: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

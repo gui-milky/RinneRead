@@ -5,18 +5,22 @@ import {
   findMatchingVocabForGroup,
   groupDictEntries,
   isPartialSelectionMatch,
+  parseCrossReferenceDefinition,
+  resolveContextSurface,
   resolvePageLemmaForGroup,
   resolveVocabSaveTarget,
 } from '@/engines/dictionaryGrouping'
+import { hasKanji } from '@/engines/highlightLayer'
 import {
   computeDictionaryTypography,
   type DictionaryTypographyMetrics,
 } from '@/engines/popoverPosition'
 import { DEFAULT_APP_PREFERENCES, VOCAB_STATUS_ORDER, VOCAB_STATUS_STYLES } from '@/theme/appearance'
-import type { DictLookupResult, VocabStatus } from '@/types/models'
+import type { DictLookupResult, VocabLookupContext, VocabStatus } from '@/types/models'
 
 interface DictionaryPopoverProps {
   lookup: DictLookupResult | null
+  lookupContext?: VocabLookupContext | null
   loading: boolean
   isExplicitSelection?: boolean
   position: {
@@ -43,6 +47,7 @@ const DEFAULT_DICTIONARY_TYPOGRAPHY = computeDictionaryTypography(
 
 export function DictionaryPopover({
   lookup,
+  lookupContext = null,
   loading,
   isExplicitSelection = false,
   position,
@@ -163,6 +168,13 @@ export function DictionaryPopover({
     if (!saveTarget) return
     const status = overrideStatus ?? vocabStatus
     setVocabStatus(status)
+    const currentSurface = resolveContextSurface({
+      activeGroup,
+      preferRawSelection,
+      lookupContext,
+      rawQuery,
+    })
+
     await upsertVocab({
       lemma: saveTarget.lemma,
       reading: saveTarget.reading,
@@ -170,6 +182,12 @@ export function DictionaryPopover({
       customNote: vocabNote.trim(),
       glossSummary: saveTarget.glossSummary,
       surfaceForms: saveTarget.surfaceForms,
+      contextSentence: lookupContext?.sentence || undefined,
+      contextSurface: currentSurface || undefined,
+      bookHash: lookupContext?.bookHash ?? null,
+      chapterTitle: lookupContext?.chapterTitle ?? null,
+      cfiRange: lookupContext?.cfiRange ?? null,
+      replaceContext: false,
     })
     setSavedFeedback(true)
     window.setTimeout(() => setSavedFeedback(false), 1600)
@@ -227,19 +245,35 @@ export function DictionaryPopover({
                     </span>
                   )}
                 </div>
-                {activeGroup.deinflectionReasons.length > 0 && (
-                  <div
-                    className="mt-0.5 flex items-center gap-1 flex-wrap"
-                    style={{
-                      color: 'var(--ink-tertiary)',
-                      fontSize: `${typography.metaPx}px`,
-                    }}
-                  >
-                    <span>{activeGroup.matchedSurface}</span>
-                    <span>←</span>
-                    <span>{activeGroup.deinflectionReasons.join(' → ')}</span>
-                  </div>
-                )}
+                {(() => {
+                  const pageLemma = resolvePageLemmaForGroup(activeGroup)
+                  const isKanjiVariant = hasKanji(pageLemma) && pageLemma !== activeGroup.expression
+                  if (activeGroup.deinflectionReasons.length === 0 && !isKanjiVariant) return null
+                  return (
+                    <div
+                      className="mt-0.5 flex items-center gap-1 flex-wrap"
+                      style={{
+                        color: 'var(--ink-tertiary)',
+                        fontSize: `${typography.metaPx}px`,
+                      }}
+                    >
+                      {activeGroup.deinflectionReasons.length > 0 ? (
+                        <>
+                          <span>{activeGroup.matchedSurface}</span>
+                          <span>←</span>
+                          <span>{activeGroup.deinflectionReasons.join(' → ')}</span>
+                          {isKanjiVariant && <span>· {pageLemma}</span>}
+                        </>
+                      ) : (
+                        <>
+                          <span>{pageLemma}</span>
+                          <span>→</span>
+                          <span>{activeGroup.expression}</span>
+                        </>
+                      )}
+                    </div>
+                  )
+                })()}
               </>
             ) : fallbackVocab ? (
               <div className="flex items-baseline gap-2 flex-wrap">
@@ -468,11 +502,25 @@ export function DictionaryPopover({
               className="list-decimal list-outside pl-5 space-y-1.5 leading-relaxed"
               style={{ fontSize: `${typography.definitionPx}px` }}
             >
-              {activeGroup.definitions.map((def, idx) => (
-                <li key={idx} style={{ color: 'var(--ink-primary)' }}>
-                  {def}
-                </li>
-              ))}
+              {activeGroup.definitions.map((def, idx) => {
+                const crossRef = parseCrossReferenceDefinition(def)
+                return (
+                  <li key={idx} style={{ color: 'var(--ink-primary)' }}>
+                    {crossRef ? (
+                      <button
+                        type="button"
+                        onClick={() => onLookup(crossRef.target)}
+                        className="text-left hover:underline cursor-pointer"
+                        style={{ color: 'var(--accent-deep)' }}
+                      >
+                        {crossRef.label}
+                      </button>
+                    ) : (
+                      def
+                    )}
+                  </li>
+                )
+              })}
             </ol>
           </>
         )}

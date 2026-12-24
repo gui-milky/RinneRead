@@ -26,6 +26,11 @@ describe('Unified Appearance Source of Truth', () => {
       READING_FONTS[0].value
     )
     expect(normalizeReadingFontFamily(READING_FONTS[1].value)).toBe(READING_FONTS[1].value)
+    const bizGothic = READING_FONTS.find((f) => f.id === 'biz-udpgothic')
+    expect(bizGothic).toBeDefined()
+    expect(bizGothic!.value).toContain('"BIZ UDPGothic"')
+    expect(bizGothic!.value.endsWith('sans-serif')).toBe(true)
+    expect(normalizeReadingFontFamily(bizGothic!.value)).toBe(bizGothic!.value)
   })
 
   it('unifies UI and EPUB reader canvas/ink tokens across every theme', () => {

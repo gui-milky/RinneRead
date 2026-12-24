@@ -35,6 +35,11 @@ export const READING_FONTS: readonly ReadingFontOption[] = [
     label: 'BIZ UDPMincho',
     value: '"BIZ UDPMincho", "Yu Mincho", serif',
   },
+  {
+    id: 'biz-udpgothic',
+    label: 'BIZ UDPGothic (Sans-Serif)',
+    value: '"BIZ UDPGothic", "Yu Gothic UI", "Yu Gothic", "Hiragino Kaku Gothic ProN", "Meiryo", sans-serif',
+  },
 ] as const
 
 const LEGACY_FONT_ALIASES: Record<string, string> = {

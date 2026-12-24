@@ -1,16 +1,15 @@
 import { useEffect, useMemo, useState } from 'react'
-import { BookOpen, LayoutGrid, List, MoreVertical, Plus, Trash2, ArrowLeftRight } from 'lucide-react'
+import { BookOpen, LayoutGrid, List, MoreVertical, Plus, Trash2 } from 'lucide-react'
 import { useLibrary } from '@/state/LibraryContext'
 import { useNotes } from '@/state/NotesContext'
 import { useGlobalSearch, useNavigation } from '@/state/NavigationContext'
-import { resolveWritingMode } from '@/engines/bookAppearance'
 
 type SortKey = 'recent' | 'title' | 'progress'
 type ProgressFilter = 'all' | 'reading' | 'unread'
 type LayoutMode = 'grid' | 'list'
 
 export function LibraryView() {
-  const { books, importBook, updateBookSettings, deleteBook } = useLibrary()
+  const { books, importBook, deleteBook } = useLibrary()
   const { notes } = useNotes()
   const { openBook } = useNavigation()
   const { globalSearchQuery } = useGlobalSearch()
@@ -62,6 +61,63 @@ export function LibraryView() {
     }
   }, [openMenuHash])
 
+  const renderBookMenu = (book: (typeof books)[number]) => {
+    const menuOpen = openMenuHash === book.bookHash
+    return (
+      <div className="relative shrink-0">
+        <button
+          type="button"
+          aria-label={`Options for ${book.title}`}
+          aria-expanded={menuOpen}
+          onPointerDown={(e) => e.stopPropagation()}
+          onClick={(e) => {
+            e.stopPropagation()
+            setOpenMenuHash(menuOpen ? null : book.bookHash)
+          }}
+          className="p-1 rounded-full opacity-70 hover:opacity-100 cursor-pointer shrink-0"
+          style={{ color: 'var(--ink-secondary)' }}
+        >
+          <MoreVertical className="w-4 h-4" />
+        </button>
+
+        {menuOpen && (
+          <div
+            onPointerDown={(e) => e.stopPropagation()}
+            className="absolute right-0 top-full mt-1 z-30 w-44 rounded-ui-control border shadow-lg py-1 text-xs"
+            style={{
+              backgroundColor: 'var(--bg-elevated)',
+              borderColor: 'var(--border-strong)',
+            }}
+          >
+            <button
+              type="button"
+              onClick={() => {
+                setOpenMenuHash(null)
+                openBook(book.bookHash)
+              }}
+              className="w-full px-3 py-2 text-left flex items-center gap-2 hover:bg-[var(--bg-subtle)] cursor-pointer"
+            >
+              <BookOpen className="w-3.5 h-3.5" />
+              <span>Open book</span>
+            </button>
+            <button
+              type="button"
+              onClick={async () => {
+                setOpenMenuHash(null)
+                await deleteBook(book.bookHash)
+              }}
+              className="w-full px-3 py-2 text-left flex items-center gap-2 hover:bg-[var(--bg-subtle)] cursor-pointer"
+              style={{ color: 'var(--pastel-sakura-deep)' }}
+            >
+              <Trash2 className="w-3.5 h-3.5" />
+              <span>Remove</span>
+            </button>
+          </div>
+        )}
+      </div>
+    )
+  }
+
   return (
     <main className="flex-1 overflow-y-auto px-page-x py-page-y pb-24 relative">
       <div className="max-w-6xl mx-auto">
@@ -75,12 +131,7 @@ export function LibraryView() {
                 aria-label="Sort books"
                 value={sortBy}
                 onChange={(e) => setSortBy(e.target.value as SortKey)}
-                className="px-3.5 py-1.5 rounded-full text-xs font-medium border cursor-pointer outline-none"
-                style={{
-                  backgroundColor: 'var(--bg-surface)',
-                  borderColor: 'var(--border-subtle)',
-                  color: 'var(--ink-primary)',
-                }}
+                className="pill-select"
               >
                 <option value="recent">Recent</option>
                 <option value="title">Title</option>
@@ -91,12 +142,7 @@ export function LibraryView() {
                 aria-label="Filter by reading progress"
                 value={progressFilter}
                 onChange={(e) => setProgressFilter(e.target.value as ProgressFilter)}
-                className="px-3.5 py-1.5 rounded-full text-xs font-medium border cursor-pointer outline-none"
-                style={{
-                  backgroundColor: 'var(--bg-surface)',
-                  borderColor: 'var(--border-subtle)',
-                  color: 'var(--ink-primary)',
-                }}
+                className="pill-select"
               >
                 <option value="all">All Books</option>
                 <option value="reading">In Progress</option>
@@ -161,7 +207,6 @@ export function LibraryView() {
           <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 gap-x-6 gap-y-8">
             {filteredBooks.map((book) => {
               const pct = Math.round(book.progress * 100)
-              const menuOpen = openMenuHash === book.bookHash
               return (
                 <article key={book.bookHash} className="group flex flex-col relative">
                   {/* Clean Soft-Shadowed Cover (no corner badges) */}
@@ -233,77 +278,8 @@ export function LibraryView() {
                       </p>
                     </div>
 
-                    <button
-                      type="button"
-                      aria-label={`Options for ${book.title}`}
-                      onPointerDown={(e) => e.stopPropagation()}
-                      onClick={(e) => {
-                        e.stopPropagation()
-                        setOpenMenuHash(menuOpen ? null : book.bookHash)
-                      }}
-                      className="p-1 -mr-1 rounded-full opacity-70 hover:opacity-100 cursor-pointer shrink-0"
-                      style={{ color: 'var(--ink-secondary)' }}
-                    >
-                      <MoreVertical className="w-4 h-4" />
-                    </button>
+                    {renderBookMenu(book)}
                   </div>
-
-                  {/* Contextual Overflow Menu */}
-                  {menuOpen && (
-                    <div
-                      onPointerDown={(e) => e.stopPropagation()}
-                      className="absolute right-0 top-[calc(100%-24px)] z-30 w-48 rounded-ui-control border shadow-lg py-1 text-xs"
-                      style={{
-                        backgroundColor: 'var(--bg-elevated)',
-                        borderColor: 'var(--border-strong)',
-                      }}
-                    >
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setOpenMenuHash(null)
-                          openBook(book.bookHash)
-                        }}
-                        className="w-full px-3 py-2 text-left flex items-center gap-2 hover:bg-[var(--bg-subtle)] cursor-pointer"
-                      >
-                        <BookOpen className="w-3.5 h-3.5" />
-                        <span>Open book</span>
-                      </button>
-                      <button
-                        type="button"
-                        onClick={async () => {
-                          setOpenMenuHash(null)
-                          const nextMode =
-                            resolveWritingMode(book) === 'horizontal' ? 'vertical' : 'horizontal'
-                          await updateBookSettings({
-                            bookHash: book.bookHash,
-                            writingMode: nextMode,
-                            forceLtr: nextMode === 'horizontal',
-                          })
-                        }}
-                        className="w-full px-3 py-2 text-left flex items-center gap-2 hover:bg-[var(--bg-subtle)] cursor-pointer"
-                      >
-                        <ArrowLeftRight className="w-3.5 h-3.5" />
-                        <span>
-                          {resolveWritingMode(book) === 'horizontal'
-                            ? 'Use Vertical Right-to-Left'
-                            : 'Use Horizontal Left-to-Right'}
-                        </span>
-                      </button>
-                      <button
-                        type="button"
-                        onClick={async () => {
-                          setOpenMenuHash(null)
-                          await deleteBook(book.bookHash)
-                        }}
-                        className="w-full px-3 py-2 text-left flex items-center gap-2 hover:bg-[var(--bg-subtle)] cursor-pointer"
-                        style={{ color: 'var(--pastel-sakura-deep)' }}
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                        <span>Remove</span>
-                      </button>
-                    </div>
-                  )}
                 </article>
               )
             })}
@@ -314,10 +290,11 @@ export function LibraryView() {
             {filteredBooks.map((book) => {
               const pct = Math.round(book.progress * 100)
               const bookNotes = noteCountByBook.get(book.bookHash) ?? 0
+              const menuOpen = openMenuHash === book.bookHash
               return (
                 <div
                   key={book.bookHash}
-                  className="rounded-ui-control p-3 border flex items-center justify-between gap-4 hover:shadow-xs transition-shadow"
+                  className={`relative rounded-ui-control p-3 border flex items-center justify-between gap-4 hover:shadow-xs transition-shadow ${menuOpen ? 'z-20' : ''}`}
                   style={{
                     backgroundColor: 'var(--bg-surface)',
                     borderColor: 'var(--border-subtle)',
@@ -354,15 +331,7 @@ export function LibraryView() {
                     </div>
                   </button>
 
-                  <button
-                    type="button"
-                    onClick={() => deleteBook(book.bookHash)}
-                    title="Remove from library"
-                    className="p-2 rounded-lg opacity-60 hover:opacity-100 cursor-pointer"
-                    style={{ color: 'var(--ink-tertiary)' }}
-                  >
-                    <Trash2 className="w-4 h-4" />
-                  </button>
+                  {renderBookMenu(book)}
                 </div>
               )
             })}

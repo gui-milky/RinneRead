@@ -135,6 +135,12 @@ export interface GlobalVocab {
   customNote: string
   glossSummary: string
   surfaceForms: string[]
+  contextSentence: string
+  contextSurface: string
+  bookHash: string | null
+  bookTitle: string | null
+  chapterTitle: string | null
+  cfiRange: string | null
   encounterCount: number
   createdAt: number
   updatedAt: number
@@ -147,6 +153,21 @@ export interface UpsertVocabInput {
   customNote: string
   glossSummary: string
   surfaceForms?: string[]
+  contextSentence?: string
+  contextSurface?: string
+  bookHash?: string | null
+  chapterTitle?: string | null
+  cfiRange?: string | null
+  replaceContext?: boolean
+}
+
+export interface VocabLookupContext {
+  sentence: string
+  surface: string
+  bookHash: string | null
+  bookTitle: string | null
+  chapterTitle: string | null
+  cfiRange: string | null
 }
 
 export interface ReadingOverride {

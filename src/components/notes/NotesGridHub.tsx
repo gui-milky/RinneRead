@@ -214,11 +214,7 @@ export function NotesGridHub() {
               aria-label="Filter by book"
               value={filterBook}
               onChange={(e) => setFilterBook(e.target.value)}
-              className="px-3.5 py-1.5 rounded-full text-xs border outline-none cursor-pointer"
-              style={{
-                backgroundColor: 'var(--bg-surface)',
-                borderColor: 'var(--border-subtle)',
-              }}
+              className="pill-select"
             >
               <option value="all">All Books ({notes.length})</option>
               {books.map((b) => (

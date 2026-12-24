@@ -151,6 +151,11 @@ impl UserDb {
                  custom_note TEXT NOT NULL DEFAULT '',
                  gloss_summary TEXT NOT NULL DEFAULT '',
                  surface_forms_json TEXT NOT NULL DEFAULT '[]',
+                 context_sentence TEXT NOT NULL DEFAULT '',
+                 context_surface TEXT NOT NULL DEFAULT '',
+                 book_hash TEXT,
+                 chapter_title TEXT,
+                 cfi_range TEXT,
                  encounter_count INTEGER NOT NULL DEFAULT 1,
                  created_at INTEGER NOT NULL,
                  updated_at INTEGER NOT NULL,
@@ -379,6 +384,22 @@ impl UserDb {
             )?;
             conn.execute_batch("PRAGMA user_version = 10;")
                 .map_err(|e| format!("Failed to run user.db v10 migration: {e}"))?;
+        }
+
+        if user_version < 11 {
+            ensure_columns(
+                &conn,
+                "global_vocab",
+                &[
+                    ("context_sentence", "TEXT NOT NULL DEFAULT ''"),
+                    ("context_surface", "TEXT NOT NULL DEFAULT ''"),
+                    ("book_hash", "TEXT"),
+                    ("chapter_title", "TEXT"),
+                    ("cfi_range", "TEXT"),
+                ],
+            )?;
+            conn.execute_batch("PRAGMA user_version = 11;")
+                .map_err(|e| format!("Failed to run user.db v11 migration: {e}"))?;
         }
 
         Ok(Self {
@@ -831,32 +852,100 @@ impl UserDb {
         let lemma = input.lemma.trim();
         let reading_hira = katakana_to_hiragana(input.reading.trim());
 
-        let existing_forms: Vec<String> = conn
+        let existing_row: Option<(
+            String,
+            String,
+            String,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        )> = conn
             .query_row(
-                "SELECT surface_forms_json FROM global_vocab
+                "SELECT surface_forms_json, context_sentence, context_surface,
+                        book_hash, chapter_title, cfi_range
+                 FROM global_vocab
                  WHERE lemma = ?1 AND reading = ?2 AND deleted_at IS NULL",
                 params![lemma, reading_hira],
-                |r| r.get::<_, String>(0),
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                    ))
+                },
             )
             .optional()
-            .map_err(|e| e.to_string())?
-            .and_then(|json| serde_json::from_str::<Vec<String>>(&json).ok())
+            .map_err(|e| e.to_string())?;
+
+        let existing_forms: Vec<String> = existing_row
+            .as_ref()
+            .and_then(|(json, _, _, _, _, _)| serde_json::from_str::<Vec<String>>(json).ok())
             .unwrap_or_default();
 
         let merged_forms = merge_surface_forms(lemma, &existing_forms, &input.surface_forms);
         let surface_forms_json =
             serde_json::to_string(&merged_forms).unwrap_or_else(|_| "[]".to_string());
 
+        let incoming_sentence: Option<String> = input
+            .context_sentence
+            .as_deref()
+            .map(|s| s.replace(['\u{FFFC}', '\u{FEFF}'], "").trim().to_string());
+        let incoming_surface: Option<String> = input
+            .context_surface
+            .as_deref()
+            .map(|s| s.replace(['\u{FFFC}', '\u{FEFF}'], "").trim().to_string());
+        let incoming_book_hash = normalize_optional_text(input.book_hash.as_deref());
+        let incoming_chapter = normalize_optional_text(input.chapter_title.as_deref());
+        let incoming_cfi = normalize_optional_text(input.cfi_range.as_deref());
+
+        let from_incoming = || match incoming_sentence.as_deref() {
+            Some(s) if !s.is_empty() => (
+                s.to_string(),
+                incoming_surface.clone().unwrap_or_default(),
+                incoming_book_hash.clone(),
+                incoming_chapter.clone(),
+                incoming_cfi.clone(),
+            ),
+            _ => (String::new(), String::new(), None, None, None),
+        };
+
+        let (final_sentence, final_surface, final_book_hash, final_chapter, final_cfi) =
+            match existing_row {
+                None => from_incoming(),
+                Some((_, ex_sentence, ex_surface, ex_book_hash, ex_chapter, ex_cfi)) => {
+                    if input.replace_context {
+                        from_incoming()
+                    } else if ex_sentence.trim().is_empty() {
+                        if matches!(incoming_sentence.as_deref(), Some(s) if !s.is_empty()) {
+                            from_incoming()
+                        } else {
+                            (ex_sentence, ex_surface, ex_book_hash, ex_chapter, ex_cfi)
+                        }
+                    } else {
+                        (ex_sentence, ex_surface, ex_book_hash, ex_chapter, ex_cfi)
+                    }
+                }
+            };
+
         conn.execute(
             "INSERT INTO global_vocab (
                 id, lemma, reading, status, custom_note, gloss_summary, surface_forms_json,
+                context_sentence, context_surface, book_hash, chapter_title, cfi_range,
                 encounter_count, created_at, updated_at, deleted_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1, ?8, ?8, NULL)
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 1, ?13, ?13, NULL)
              ON CONFLICT(lemma, reading) DO UPDATE SET
                 status = excluded.status,
                 custom_note = excluded.custom_note,
                 gloss_summary = CASE WHEN excluded.gloss_summary != '' THEN excluded.gloss_summary ELSE global_vocab.gloss_summary END,
                 surface_forms_json = excluded.surface_forms_json,
+                context_sentence = excluded.context_sentence,
+                context_surface = excluded.context_surface,
+                book_hash = excluded.book_hash,
+                chapter_title = excluded.chapter_title,
+                cfi_range = excluded.cfi_range,
                 encounter_count = global_vocab.encounter_count + 1,
                 updated_at = excluded.updated_at,
                 deleted_at = NULL",
@@ -868,16 +957,24 @@ impl UserDb {
                 input.custom_note,
                 input.gloss_summary,
                 surface_forms_json,
+                final_sentence,
+                final_surface,
+                final_book_hash,
+                final_chapter,
+                final_cfi,
                 now,
             ],
         )
         .map_err(|e| format!("upsert_vocab error: {e}"))?;
 
         conn.query_row(
-            "SELECT id, lemma, reading, status, custom_note, gloss_summary, surface_forms_json,
-                    encounter_count, created_at, updated_at
-             FROM global_vocab
-             WHERE lemma = ?1 AND reading = ?2 AND deleted_at IS NULL",
+            "SELECT v.id, v.lemma, v.reading, v.status, v.custom_note, v.gloss_summary,
+                    v.surface_forms_json, v.context_sentence, v.context_surface,
+                    v.book_hash, b.title, v.chapter_title, v.cfi_range,
+                    v.encounter_count, v.created_at, v.updated_at
+             FROM global_vocab v
+             LEFT JOIN books b ON b.book_hash = v.book_hash
+             WHERE v.lemma = ?1 AND v.reading = ?2 AND v.deleted_at IS NULL",
             params![lemma, reading_hira],
             row_to_vocab,
         )
@@ -888,11 +985,14 @@ impl UserDb {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         let mut stmt = conn
             .prepare(
-                "SELECT id, lemma, reading, status, custom_note, gloss_summary, surface_forms_json,
-                        encounter_count, created_at, updated_at
-                 FROM global_vocab
-                 WHERE deleted_at IS NULL
-                 ORDER BY updated_at DESC",
+                "SELECT v.id, v.lemma, v.reading, v.status, v.custom_note, v.gloss_summary,
+                        v.surface_forms_json, v.context_sentence, v.context_surface,
+                        v.book_hash, b.title, v.chapter_title, v.cfi_range,
+                        v.encounter_count, v.created_at, v.updated_at
+                 FROM global_vocab v
+                 LEFT JOIN books b ON b.book_hash = v.book_hash
+                 WHERE v.deleted_at IS NULL
+                 ORDER BY v.updated_at DESC",
             )
             .map_err(|e| e.to_string())?;
         let rows = stmt
@@ -919,11 +1019,14 @@ impl UserDb {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         let mut stmt = conn
             .prepare(
-                "SELECT id, lemma, reading, status, custom_note, gloss_summary, surface_forms_json,
-                        encounter_count, created_at, updated_at
-                 FROM global_vocab
-                 WHERE deleted_at IS NULL
-                 ORDER BY updated_at DESC",
+                "SELECT v.id, v.lemma, v.reading, v.status, v.custom_note, v.gloss_summary,
+                        v.surface_forms_json, v.context_sentence, v.context_surface,
+                        v.book_hash, b.title, v.chapter_title, v.cfi_range,
+                        v.encounter_count, v.created_at, v.updated_at
+                 FROM global_vocab v
+                 LEFT JOIN books b ON b.book_hash = v.book_hash
+                 WHERE v.deleted_at IS NULL
+                 ORDER BY v.updated_at DESC",
             )
             .map_err(|e| e.to_string())?;
         let all_vocab: Vec<GlobalVocab> = stmt
@@ -1247,9 +1350,15 @@ fn row_to_vocab(r: &rusqlite::Row<'_>) -> rusqlite::Result<GlobalVocab> {
         custom_note: r.get(4)?,
         gloss_summary: r.get(5)?,
         surface_forms,
-        encounter_count: r.get(7)?,
-        created_at: r.get(8)?,
-        updated_at: r.get(9)?,
+        context_sentence: r.get(7)?,
+        context_surface: r.get(8)?,
+        book_hash: r.get(9)?,
+        book_title: r.get(10)?,
+        chapter_title: r.get(11)?,
+        cfi_range: r.get(12)?,
+        encounter_count: r.get(13)?,
+        created_at: r.get(14)?,
+        updated_at: r.get(15)?,
     })
 }
 
@@ -1849,6 +1958,10 @@ impl DictDb {
             }
         }
 
+        // Resolve pure JMdict redirect stubs (e.g. `よじ上る` -> `→ よじ登る`) transparently
+        // while keeping the author's matched_surface / matched_term / deinflection_reasons.
+        let mut all_entries = resolve_redirect_entries(&conn, all_entries)?;
+
         // Sort: longest matched surface first, then fewer deinflection steps,
         // then exact expression match before reading-only match, then higher score
         all_entries.sort_by(|a, b| {
@@ -1917,6 +2030,274 @@ impl DictDb {
         }
         map
     }
+}
+
+const MAX_REDIRECT_DEPTH: usize = 2;
+
+fn is_kana_reading(s: &str) -> bool {
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    trimmed.chars().all(|c| {
+        ('\u{3040}'..='\u{309F}').contains(&c)
+            || ('\u{30A0}'..='\u{30FF}').contains(&c)
+            || matches!(c, 'ー' | '・' | ' ' | '　')
+    })
+}
+
+/// Parses a Yomitan JMdict redirect definition such as `"⟶ よじ登る"`, `"→ 行く (ゆく)"`,
+/// `"⟶ 行き詰まる （ いきづまる ）"`, or `"→ 攀じ登る【よじのぼる】"` into
+/// `(target_expr, optional_hiragana_reading)`.
+fn parse_redirect_definition(def: &str) -> Option<(String, Option<String>)> {
+    let trimmed = def.trim();
+    let rest = trimmed
+        .strip_prefix(|c| matches!(c, '⟶' | '→' | '⇒' | '➔' | '➜' | '➞'))?
+        .trim();
+    if rest.is_empty() {
+        return None;
+    }
+
+    for (open, close) in [('(', ')'), ('（', '）'), ('【', '】')] {
+        if let Some(without_close) = rest.strip_suffix(close) {
+            if let Some(open_idx) = without_close.rfind(open) {
+                let prefix = without_close[..open_idx].trim();
+                let inner = without_close[open_idx + open.len_utf8()..].trim();
+                if !prefix.is_empty() {
+                    let reading = if is_kana_reading(inner) {
+                        Some(katakana_to_hiragana(inner))
+                    } else {
+                        None
+                    };
+                    return Some((prefix.to_string(), reading));
+                }
+            }
+        }
+    }
+
+    Some((rest.to_string(), None))
+}
+
+fn is_pure_redirect_entry(entry: &DictEntry) -> bool {
+    !entry.definitions.is_empty()
+        && entry
+            .definitions
+            .iter()
+            .all(|d| parse_redirect_definition(d).is_some())
+}
+
+fn push_merged_entry(
+    out: &mut Vec<DictEntry>,
+    index: &mut HashMap<(String, String, String), usize>,
+    item: DictEntry,
+) {
+    let key = (
+        item.dictionary_title.clone(),
+        item.expression.clone(),
+        item.reading.clone(),
+    );
+    if let Some(&idx) = index.get(&key) {
+        let existing = &mut out[idx];
+        for def in item.definitions {
+            let norm = def.trim().to_lowercase();
+            if !norm.is_empty()
+                && !existing
+                    .definitions
+                    .iter()
+                    .any(|d| d.trim().to_lowercase() == norm)
+            {
+                existing.definitions.push(def);
+            }
+        }
+        for tag in item.tags {
+            if !existing.tags.contains(&tag) {
+                existing.tags.push(tag);
+            }
+        }
+        if item.score > existing.score {
+            existing.score = item.score;
+        }
+    } else {
+        index.insert(key, out.len());
+        out.push(item);
+    }
+}
+
+fn query_redirect_target(
+    conn: &Connection,
+    dict_title: &str,
+    target_expr: &str,
+    target_reading: Option<&str>,
+) -> Result<Vec<DictEntry>, String> {
+    let run_query = |sql: &str, term: &str| -> Result<Vec<DictEntry>, String> {
+        let mut stmt = conn.prepare(sql).map_err(|e| e.to_string())?;
+        let found = stmt
+            .query_map(params![dict_title, term], |r| {
+                let glossary_json: String = r.get(6)?;
+                let definitions: Vec<String> =
+                    serde_json::from_str(&glossary_json).unwrap_or_default();
+                let tags_str: String = r.get(7)?;
+                let tags: Vec<String> = tags_str
+                    .split_whitespace()
+                    .map(|s| s.to_string())
+                    .collect();
+                Ok(DictEntry {
+                    id: r.get(0)?,
+                    dictionary_title: r.get(1)?,
+                    expression: r.get(2)?,
+                    reading: r.get(3)?,
+                    rules: r.get(4)?,
+                    score: r.get(5)?,
+                    definitions,
+                    tags,
+                    matched_surface: String::new(),
+                    matched_term: String::new(),
+                    deinflection_reasons: vec![],
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        Ok(found.flatten().collect())
+    };
+
+    const EXPR_SQL: &str =
+        "SELECT t.id, d.title, t.expression, t.reading, t.rules, t.score, t.glossary_json, t.tags
+         FROM terms t
+         JOIN dictionaries d ON d.id = t.dict_id
+         WHERE d.enabled = 1 AND d.title = ?1 AND t.expression = ?2
+         ORDER BY t.score DESC
+         LIMIT 16";
+
+    const READ_SQL: &str =
+        "SELECT t.id, d.title, t.expression, t.reading, t.rules, t.score, t.glossary_json, t.tags
+         FROM terms t
+         JOIN dictionaries d ON d.id = t.dict_id
+         WHERE d.enabled = 1 AND d.title = ?1 AND t.reading = ?2
+         ORDER BY t.score DESC
+         LIMIT 16";
+
+    let mut rows = run_query(EXPR_SQL, target_expr)?;
+    if rows.is_empty() {
+        let hira = katakana_to_hiragana(target_expr);
+        rows = run_query(READ_SQL, &hira)?;
+    }
+    if rows.is_empty() && (target_expr.contains('・') || target_expr.contains('、')) {
+        for part in target_expr.split(['・', '、']) {
+            let p = part.trim();
+            if p.is_empty() {
+                continue;
+            }
+            let mut part_rows = run_query(EXPR_SQL, p)?;
+            if part_rows.is_empty() {
+                let hira = katakana_to_hiragana(p);
+                part_rows = run_query(READ_SQL, &hira)?;
+            }
+            rows.extend(part_rows);
+        }
+    }
+
+    // Exclude JMdict `tags = "forms"` metadata rows whenever real definition rows exist
+    let def_rows: Vec<DictEntry> = rows
+        .iter()
+        .filter(|r| !(r.tags.len() == 1 && r.tags[0] == "forms"))
+        .cloned()
+        .collect();
+    let rows = if !def_rows.is_empty() { def_rows } else { rows };
+
+    if let Some(reading) = target_reading {
+        let matching: Vec<DictEntry> = rows
+            .iter()
+            .filter(|r| katakana_to_hiragana(&r.reading) == reading)
+            .cloned()
+            .collect();
+        if !matching.is_empty() {
+            return Ok(matching);
+        }
+    }
+
+    Ok(rows)
+}
+
+fn resolve_stub_recursive(
+    conn: &Connection,
+    original: &DictEntry,
+    current: &DictEntry,
+    depth: usize,
+    visited: &mut HashSet<(String, String, String)>,
+    out: &mut Vec<DictEntry>,
+    index: &mut HashMap<(String, String, String), usize>,
+) -> Result<usize, String> {
+    let mut resolved_count = 0usize;
+    for def in &current.definitions {
+        let Some((target_expr, target_reading)) = parse_redirect_definition(def) else {
+            continue;
+        };
+        let rows = query_redirect_target(
+            conn,
+            &current.dictionary_title,
+            &target_expr,
+            target_reading.as_deref(),
+        )?;
+        for mut row in rows {
+            row.matched_surface = original.matched_surface.clone();
+            row.matched_term = original.matched_term.clone();
+            row.deinflection_reasons = original.deinflection_reasons.clone();
+
+            if is_pure_redirect_entry(&row) {
+                if depth < MAX_REDIRECT_DEPTH {
+                    let key = (
+                        row.dictionary_title.clone(),
+                        row.expression.clone(),
+                        row.reading.clone(),
+                    );
+                    if visited.insert(key) {
+                        resolved_count += resolve_stub_recursive(
+                            conn,
+                            original,
+                            &row,
+                            depth + 1,
+                            visited,
+                            out,
+                            index,
+                        )?;
+                    }
+                }
+            } else {
+                resolved_count += 1;
+                push_merged_entry(out, index, row);
+            }
+        }
+    }
+    Ok(resolved_count)
+}
+
+fn resolve_redirect_entries(
+    conn: &Connection,
+    entries: Vec<DictEntry>,
+) -> Result<Vec<DictEntry>, String> {
+    let mut out: Vec<DictEntry> = Vec::new();
+    let mut index: HashMap<(String, String, String), usize> = HashMap::new();
+
+    for entry in entries {
+        if !is_pure_redirect_entry(&entry) {
+            push_merged_entry(&mut out, &mut index, entry);
+            continue;
+        }
+
+        let mut visited: HashSet<(String, String, String)> = HashSet::new();
+        visited.insert((
+            entry.dictionary_title.clone(),
+            entry.expression.clone(),
+            entry.reading.clone(),
+        ));
+
+        let resolved =
+            resolve_stub_recursive(conn, &entry, &entry, 0, &mut visited, &mut out, &mut index)?;
+        if resolved == 0 {
+            push_merged_entry(&mut out, &mut index, entry);
+        }
+    }
+
+    Ok(out)
 }
 
 fn extract_yomitan_glossary(val: &Value) -> Vec<String> {
@@ -2108,6 +2489,12 @@ mod tests {
                 custom_note: "to eat".into(),
                 gloss_summary: "to eat".into(),
                 surface_forms: vec!["たべる".into()],
+                context_sentence: None,
+                context_surface: None,
+                book_hash: None,
+                chapter_title: None,
+                cfi_range: None,
+                replace_context: false,
             })
             .unwrap();
         assert_eq!(v1.reading, "たべる");
@@ -2122,6 +2509,12 @@ mod tests {
                 custom_note: "mastered!".into(),
                 gloss_summary: "".into(),
                 surface_forms: vec!["タベル".into()],
+                context_sentence: None,
+                context_surface: None,
+                book_hash: None,
+                chapter_title: None,
+                cfi_range: None,
+                replace_context: false,
             })
             .unwrap();
         assert_eq!(v2.encounter_count, 2);
@@ -2994,6 +3387,12 @@ mod tests {
                 custom_note: "nod".into(),
                 gloss_summary: "to nod".into(),
                 surface_forms: vec!["頷く".into()],
+                context_sentence: None,
+                context_surface: None,
+                book_hash: None,
+                chapter_title: None,
+                cfi_range: None,
+                replace_context: false,
             })
             .unwrap();
         assert_eq!(saved.lemma, "うなずく");
@@ -3204,5 +3603,364 @@ mod tests {
 
         let book = db.get_book("v9book").unwrap().unwrap();
         assert!(book.paragraph_spacing_em.is_none());
+    }
+
+    #[test]
+    fn user_db_v11_migration_and_vocab_context_sentence_semantics() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("legacy_v10.db");
+
+        // Seed a v10 database lacking global_vocab context columns
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE books (
+                     book_hash TEXT PRIMARY KEY,
+                     title TEXT NOT NULL,
+                     author TEXT NOT NULL DEFAULT '',
+                     cover_data_url TEXT,
+                     file_path TEXT NOT NULL,
+                     original_dir TEXT NOT NULL DEFAULT 'rtl',
+                     force_ltr INTEGER NOT NULL DEFAULT 0,
+                     writing_mode TEXT,
+                     furigana_mode TEXT NOT NULL DEFAULT 'show',
+                     auto_furigana INTEGER NOT NULL DEFAULT 0,
+                     last_cfi TEXT,
+                     progress REAL NOT NULL DEFAULT 0.0,
+                     last_chapter TEXT,
+                     theme TEXT,
+                     font_family TEXT,
+                     font_size_px INTEGER,
+                     line_height REAL,
+                     paragraph_spacing_em REAL,
+                     margin_top_px INTEGER,
+                     margin_bottom_px INTEGER,
+                     margin_horizontal_px INTEGER,
+                     flow TEXT,
+                     reading_time_ms INTEGER NOT NULL DEFAULT 0,
+                     added_at INTEGER NOT NULL,
+                     updated_at INTEGER NOT NULL,
+                     deleted_at INTEGER
+                 );
+                 CREATE TABLE global_vocab (
+                     id TEXT PRIMARY KEY,
+                     lemma TEXT NOT NULL,
+                     reading TEXT NOT NULL,
+                     status TEXT NOT NULL DEFAULT 'learning',
+                     custom_note TEXT NOT NULL DEFAULT '',
+                     gloss_summary TEXT NOT NULL DEFAULT '',
+                     surface_forms_json TEXT NOT NULL DEFAULT '[]',
+                     encounter_count INTEGER NOT NULL DEFAULT 1,
+                     created_at INTEGER NOT NULL,
+                     updated_at INTEGER NOT NULL,
+                     deleted_at INTEGER,
+                     UNIQUE(lemma, reading)
+                 );
+                 INSERT INTO books (book_hash, title, author, file_path, added_at, updated_at)
+                 VALUES ('book-1', '春の古書店', '著者', 'book1.epub', 100, 100);
+                 INSERT INTO books (book_hash, title, author, file_path, added_at, updated_at)
+                 VALUES ('book-2', '夏の図書館', '著者二', 'book2.epub', 100, 100);
+                 INSERT INTO global_vocab (id, lemma, reading, status, custom_note, gloss_summary, surface_forms_json, encounter_count, created_at, updated_at)
+                 VALUES ('v-empty', '傾斜', 'けいしゃ', 'new', '', 'inclination', '[]', 1, 100, 100);
+                 PRAGMA user_version = 10;",
+            )
+            .unwrap();
+        }
+
+        let db = UserDb::open(&db_path).unwrap();
+
+        // Pre-existing v10 row defaults to empty context / None metadata
+        let list = db.list_vocab().unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].context_sentence, "");
+        assert_eq!(list[0].context_surface, "");
+        assert!(list[0].book_hash.is_none());
+        assert!(list[0].book_title.is_none());
+        assert!(list[0].chapter_title.is_none());
+        assert!(list[0].cfi_range.is_none());
+
+        // Auto-fill empty existing entry even when replace_context is false
+        let filled = db
+            .upsert_vocab(&UpsertVocabInput {
+                lemma: "傾斜".into(),
+                reading: "けいしゃ".into(),
+                status: "new".into(),
+                custom_note: "".into(),
+                gloss_summary: "inclination".into(),
+                surface_forms: vec![],
+                context_sentence: Some(" \u{FFFC}屋根の傾斜が急だった。\u{FEFF} ".into()),
+                context_surface: Some("傾斜".into()),
+                book_hash: Some("book-1".into()),
+                chapter_title: Some("\u{FFFC} 第一章 ".into()),
+                cfi_range: Some("epubcfi(/6/4!/4/2)".into()),
+                replace_context: false,
+            })
+            .unwrap();
+        assert_eq!(filled.context_sentence, "屋根の傾斜が急だった。");
+        assert_eq!(filled.context_surface, "傾斜");
+        assert_eq!(filled.book_hash.as_deref(), Some("book-1"));
+        assert_eq!(filled.book_title.as_deref(), Some("春の古書店"));
+        assert_eq!(filled.chapter_title.as_deref(), Some("第一章"));
+        assert_eq!(filled.cfi_range.as_deref(), Some("epubcfi(/6/4!/4/2)"));
+
+        // Updating status with replace_context = false preserves original sentence & location
+        let status_only = db
+            .upsert_vocab(&UpsertVocabInput {
+                lemma: "傾斜".into(),
+                reading: "けいしゃ".into(),
+                status: "learning".into(),
+                custom_note: "slope".into(),
+                gloss_summary: "".into(),
+                surface_forms: vec![],
+                context_sentence: Some("別の文だった。".into()),
+                context_surface: Some("傾斜".into()),
+                book_hash: Some("book-2".into()),
+                chapter_title: Some("第二章".into()),
+                cfi_range: Some("epubcfi(/6/8!/4/4)".into()),
+                replace_context: false,
+            })
+            .unwrap();
+        assert_eq!(status_only.status, "learning");
+        assert_eq!(status_only.context_sentence, "屋根の傾斜が急だった。");
+        assert_eq!(status_only.book_hash.as_deref(), Some("book-1"));
+        assert_eq!(status_only.book_title.as_deref(), Some("春の古書店"));
+        assert_eq!(status_only.chapter_title.as_deref(), Some("第一章"));
+        assert_eq!(status_only.cfi_range.as_deref(), Some("epubcfi(/6/4!/4/2)"));
+
+        // replace_context = true overwrites sentence & location
+        let replaced = db
+            .upsert_vocab(&UpsertVocabInput {
+                lemma: "傾斜".into(),
+                reading: "けいしゃ".into(),
+                status: "learning".into(),
+                custom_note: "slope".into(),
+                gloss_summary: "".into(),
+                surface_forms: vec![],
+                context_sentence: Some("道がゆるやかに傾斜していた。".into()),
+                context_surface: Some("傾斜".into()),
+                book_hash: Some("book-2".into()),
+                chapter_title: Some("第二章".into()),
+                cfi_range: Some("epubcfi(/6/8!/4/4)".into()),
+                replace_context: true,
+            })
+            .unwrap();
+        assert_eq!(replaced.context_sentence, "道がゆるやかに傾斜していた。");
+        assert_eq!(replaced.book_hash.as_deref(), Some("book-2"));
+        assert_eq!(replaced.book_title.as_deref(), Some("夏の図書館"));
+        assert_eq!(replaced.chapter_title.as_deref(), Some("第二章"));
+        assert_eq!(replaced.cfi_range.as_deref(), Some("epubcfi(/6/8!/4/4)"));
+
+        // Soft-deleting the book still retains book_title via LEFT JOIN books
+        db.delete_book("book-2").unwrap();
+        let after_book_del = db.list_vocab().unwrap();
+        assert_eq!(after_book_del[0].book_title.as_deref(), Some("夏の図書館"));
+
+        // Clearing sentence with replace_context = true clears surface & location metadata
+        let cleared = db
+            .upsert_vocab(&UpsertVocabInput {
+                lemma: "傾斜".into(),
+                reading: "けいしゃ".into(),
+                status: "learning".into(),
+                custom_note: "slope".into(),
+                gloss_summary: "".into(),
+                surface_forms: vec![],
+                context_sentence: Some("   ".into()),
+                context_surface: Some("傾斜".into()),
+                book_hash: Some("book-2".into()),
+                chapter_title: Some("第二章".into()),
+                cfi_range: Some("epubcfi(/6/8!/4/4)".into()),
+                replace_context: true,
+            })
+            .unwrap();
+        assert_eq!(cleared.context_sentence, "");
+        assert_eq!(cleared.context_surface, "");
+        assert!(cleared.book_hash.is_none());
+        assert!(cleared.book_title.is_none());
+        assert!(cleared.chapter_title.is_none());
+        assert!(cleared.cfi_range.is_none());
+
+        // Soft-deleting vocab and re-creating starts fresh without resurrecting old sentence
+        let initial = db
+            .upsert_vocab(&UpsertVocabInput {
+                lemma: "木漏れ日".into(),
+                reading: "こもれび".into(),
+                status: "new".into(),
+                custom_note: "".into(),
+                gloss_summary: "sunlight through leaves".into(),
+                surface_forms: vec![],
+                context_sentence: Some("古い文。".into()),
+                context_surface: Some("木漏れ日".into()),
+                book_hash: Some("book-1".into()),
+                chapter_title: Some("第一章".into()),
+                cfi_range: Some("epubcfi(/6/4!/4/8)".into()),
+                replace_context: false,
+            })
+            .unwrap();
+        db.delete_vocab(&initial.id).unwrap();
+        let recreated = db
+            .upsert_vocab(&UpsertVocabInput {
+                lemma: "木漏れ日".into(),
+                reading: "こもれび".into(),
+                status: "new".into(),
+                custom_note: "".into(),
+                gloss_summary: "sunlight through leaves".into(),
+                surface_forms: vec![],
+                context_sentence: None,
+                context_surface: None,
+                book_hash: None,
+                chapter_title: None,
+                cfi_range: None,
+                replace_context: false,
+            })
+            .unwrap();
+        assert_eq!(recreated.context_sentence, "");
+        assert_eq!(recreated.context_surface, "");
+        assert!(recreated.book_hash.is_none());
+        assert!(recreated.cfi_range.is_none());
+    }
+
+    #[test]
+    fn dict_db_resolves_jmdict_redirect_stubs_and_preserves_author_matched_term() {
+        let dir = tempdir().unwrap();
+        let user_db = UserDb::open(&dir.path().join("user.db")).unwrap();
+        let dict_db = DictDb::open(&dir.path().join("dict.db")).unwrap();
+
+        dict_db.seed_test_terms(
+            dict_catalog::JMDICT_EN_PACK_ID,
+            "JMdict (English)",
+            &[
+                ("よじ上る", "よじ上る", "v5", -5030000, "", &["⟶ よじ登る"]),
+                (
+                    "よじ登る",
+                    "よじのぼる",
+                    "v5",
+                    -200,
+                    "v5r vi",
+                    &["to climb up", "to clamber up"],
+                ),
+                (
+                    "よじ登る",
+                    "よじのぼる",
+                    "v5",
+                    -201,
+                    "forms",
+                    &["よじ登る", "攀じ登る（🅁）", "攀じ上る（🅁）"],
+                ),
+                (
+                    "よじ登る",
+                    "よじのぼる",
+                    "v5",
+                    -202,
+                    "v5r",
+                    &["to scramble up"],
+                ),
+                ("往く", "往く", "v5", 400, "", &["→ 行く (ゆく)"]),
+                ("行く", "いく", "v5", 950, "v5k", &["to go (iku)"]),
+                ("行く", "ゆく", "v5", 850, "v5k", &["to go (yuku)"]),
+                // Fullwidth-paren reading-qualified long-arrow redirect matching real JMdict rows
+                (
+                    "行詰る",
+                    "行詰る",
+                    "v5",
+                    -500,
+                    "",
+                    &["⟶ 行き詰まる （ いきづまる ）"],
+                ),
+                (
+                    "行き詰まる",
+                    "いきづまる",
+                    "v5",
+                    900,
+                    "v5r vi",
+                    &["to reach a deadlock"],
+                ),
+                (
+                    "行き詰まる",
+                    "ゆきづまる",
+                    "v5",
+                    800,
+                    "v5r vi",
+                    &["to reach a deadlock (yukizumaru)"],
+                ),
+                // Multi-hop cycle (must terminate safely and fall back to stub)
+                ("輪甲", "りんこう", "n", 100, "", &["→ 輪乙"]),
+                ("輪乙", "りんおつ", "n", 100, "", &["→ 輪甲"]),
+                // Unresolvable target (must fall back to keeping stub)
+                ("幻語", "げんご", "n", 100, "", &["→ 存在しない語"]),
+            ],
+        );
+
+        // Conjugated long-arrow redirect stub resolves to canonical entry with merged definitions
+        // & tags, skips `forms` metadata rows, and preserves author's matched_surface / matched_term
+        let res = dict_db.lookup("よじ上って", &user_db).unwrap();
+        assert_eq!(res.entries.len(), 1);
+        let e = &res.entries[0];
+        assert_eq!(e.expression, "よじ登る");
+        assert_eq!(e.reading, "よじのぼる");
+        assert_eq!(e.matched_surface, "よじ上って");
+        assert_eq!(e.matched_term, "よじ上る");
+        assert_eq!(e.deinflection_reasons, vec!["-te"]);
+        assert_eq!(
+            e.definitions,
+            vec!["to climb up", "to clamber up", "to scramble up"]
+        );
+        assert_eq!(e.tags, vec!["v5r", "vi"]);
+
+        // Fullwidth-paren reading-qualified long-arrow redirect filters to the matching reading
+        let res_fw = dict_db.lookup("行詰る", &user_db).unwrap();
+        assert_eq!(res_fw.entries.len(), 1);
+        assert_eq!(res_fw.entries[0].expression, "行き詰まる");
+        assert_eq!(res_fw.entries[0].reading, "いきづまる");
+        assert_eq!(res_fw.entries[0].definitions, vec!["to reach a deadlock"]);
+
+        // Reading-qualified redirect filters to the matching reading
+        let res_reading = dict_db.lookup("往く", &user_db).unwrap();
+        assert_eq!(res_reading.entries.len(), 1);
+        assert_eq!(res_reading.entries[0].expression, "行く");
+        assert_eq!(res_reading.entries[0].reading, "ゆく");
+        assert_eq!(res_reading.entries[0].definitions, vec!["to go (yuku)"]);
+
+        // Cycle protection terminates cleanly and keeps the original stub
+        let res_cycle = dict_db.lookup("輪甲", &user_db).unwrap();
+        assert_eq!(res_cycle.entries.len(), 1);
+        assert_eq!(res_cycle.entries[0].expression, "輪甲");
+        assert_eq!(res_cycle.entries[0].definitions, vec!["→ 輪乙"]);
+
+        // Unresolvable redirect falls back cleanly to original stub
+        let res_missing = dict_db.lookup("幻語", &user_db).unwrap();
+        assert_eq!(res_missing.entries.len(), 1);
+        assert_eq!(res_missing.entries[0].definitions, vec!["→ 存在しない語"]);
+
+        // Global vocab lookup matches whether saved under author's spelling (`よじ上る`)
+        // or canonical spelling (`よじ登る`)
+        user_db
+            .upsert_vocab(&UpsertVocabInput {
+                lemma: "よじ上る".into(),
+                reading: "よじのぼる".into(),
+                status: "learning".into(),
+                custom_note: "".into(),
+                gloss_summary: "to climb up".into(),
+                surface_forms: vec!["よじ登る".into()],
+                context_sentence: None,
+                context_surface: None,
+                book_hash: None,
+                chapter_title: None,
+                cfi_range: None,
+                replace_context: false,
+            })
+            .unwrap();
+        let res_author = dict_db.lookup("よじ上って", &user_db).unwrap();
+        assert_eq!(
+            res_author.global_vocab.as_ref().map(|v| v.lemma.as_str()),
+            Some("よじ上る")
+        );
+        let res_canonical = dict_db.lookup("よじ登った", &user_db).unwrap();
+        assert_eq!(
+            res_canonical
+                .global_vocab
+                .as_ref()
+                .map(|v| v.lemma.as_str()),
+            Some("よじ上る")
+        );
     }
 }

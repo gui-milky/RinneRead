@@ -1,8 +1,11 @@
 import { describe, expect, it } from 'vitest'
 import {
+  findContextMatchRange,
   findMatchingVocabForGroup,
   groupDictEntries,
   isPartialSelectionMatch,
+  parseCrossReferenceDefinition,
+  resolveContextSurface,
   resolveVocabSaveTarget,
 } from '@/engines/dictionaryGrouping'
 import {
@@ -225,6 +228,12 @@ describe('resolveVocabSaveTarget (Option A: page-script-first)', () => {
       customNote: 'nod',
       glossSummary: 'to nod',
       surfaceForms: ['頷く'],
+      contextSentence: '',
+      contextSurface: '',
+      bookHash: null,
+      bookTitle: null,
+      chapterTitle: null,
+      cfiRange: null,
       encounterCount: 1,
       createdAt: 1,
       updatedAt: 1,
@@ -245,6 +254,146 @@ describe('resolveVocabSaveTarget (Option A: page-script-first)', () => {
     })
     expect(target?.lemma).toBe('うなずく')
     expect(target?.surfaceForms).toEqual(['頷く'])
+  })
+
+  it('saves resolved redirect variant under the author spelling with canonical reading, glosses, and linked kanji form', () => {
+    const entries = [
+      makeEntry({
+        expression: 'よじ登る',
+        reading: 'よじのぼる',
+        rules: 'v5',
+        definitions: ['to climb up', 'to clamber up'],
+        tags: ['v5r', 'vt'],
+        matchedSurface: 'よじ上って',
+        matchedTerm: 'よじ上る',
+        deinflectionReasons: ['-te'],
+      }),
+    ]
+    const [group] = groupDictEntries(entries)
+    const lookup: DictLookupResult = {
+      query: 'よじ上って',
+      matchedLength: 5,
+      entries,
+      globalVocab: null,
+    }
+
+    const target = resolveVocabSaveTarget({ lookup, activeGroup: group, existingVocab: null })
+    expect(target).toEqual({
+      lemma: 'よじ上る',
+      reading: 'よじのぼる',
+      surfaceForms: ['よじ登る'],
+      glossSummary: 'to climb up; to clamber up',
+    })
+  })
+})
+
+describe('parseCrossReferenceDefinition', () => {
+  it('parses arrow cross-references with optional readings or notes', () => {
+    expect(parseCrossReferenceDefinition('⟶ よじ登る')).toEqual({
+      target: 'よじ登る',
+      label: '⟶ よじ登る',
+    })
+    expect(parseCrossReferenceDefinition('⟶ 鍼医 （ はりい ）')).toEqual({
+      target: '鍼医',
+      label: '⟶ 鍼医 （ はりい ）',
+    })
+    expect(parseCrossReferenceDefinition('→ よじ登る')).toEqual({
+      target: 'よじ登る',
+      label: '→ よじ登る',
+    })
+    expect(parseCrossReferenceDefinition('→ 行く (ゆく)')).toEqual({
+      target: '行く',
+      label: '→ 行く (ゆく)',
+    })
+    expect(parseCrossReferenceDefinition('→ 攀じ登る【よじのぼる】')).toEqual({
+      target: '攀じ登る',
+      label: '→ 攀じ登る【よじのぼる】',
+    })
+    expect(parseCrossReferenceDefinition('to climb up')).toBeNull()
+    expect(parseCrossReferenceDefinition('→   ')).toBeNull()
+  })
+})
+
+describe('findContextMatchRange', () => {
+  it('prioritizes exact inflected contextSurface over lemma and surfaceForms', () => {
+    const sentence = '彼女は静かにうなずいた。'
+    expect(findContextMatchRange(sentence, ['うなずいた', 'うなずく', '頷く'])).toEqual({
+      start: 6,
+      end: 11,
+    })
+  })
+
+  it('falls back to lemma and longest matching surfaceForm, returning null when absent', () => {
+    const sentence = '彼女は頷いて笑った。'
+    expect(findContextMatchRange(sentence, ['', 'うなずく', '頷いて', '頷'])).toEqual({
+      start: 3,
+      end: 6,
+    })
+    expect(findContextMatchRange(sentence, ['うなずく', '頷く'])).toBeNull()
+    expect(findContextMatchRange('', ['うなずく'])).toBeNull()
+  })
+})
+
+describe('resolveContextSurface', () => {
+  const sampleGroup = groupDictEntries([
+    {
+      id: 1,
+      dictionaryTitle: 'JMdict (English)',
+      expression: '木漏れ日',
+      reading: 'こもれび',
+      rules: 'n',
+      score: 900,
+      definitions: ['sunlight filtering through leaves'],
+      tags: ['n'],
+      matchedSurface: '木漏れ日',
+      matchedTerm: '木漏れ日',
+      deinflectionReasons: [],
+    },
+  ])[0]
+
+  it('uses matchedSurface for dictionary matches so Shift+Hover slices do not leak into contextSurface', () => {
+    expect(
+      resolveContextSurface({
+        activeGroup: sampleGroup,
+        preferRawSelection: false,
+        lookupContext: {
+          sentence: '木漏れ日が柔らかく差していた。',
+          surface: '木漏れ日が柔らかく',
+          bookHash: 'b1',
+          bookTitle: '春の古書店',
+          chapterTitle: '第一章',
+          cfiRange: 'epubcfi(/6/4!/4/2)',
+        },
+        rawQuery: '木漏れ日が柔らかく',
+      })
+    ).toBe('木漏れ日')
+  })
+
+  it('uses raw lookup surface when saving an explicit raw selection or unlisted word', () => {
+    expect(
+      resolveContextSurface({
+        activeGroup: sampleGroup,
+        preferRawSelection: true,
+        lookupContext: {
+          sentence: '小鳥遊さんが笑った。',
+          surface: '小鳥遊',
+          bookHash: 'b1',
+          bookTitle: '春の古書店',
+          chapterTitle: '第一章',
+          cfiRange: 'epubcfi(/6/4!/4/2)',
+        },
+        rawQuery: '小鳥遊',
+      })
+    ).toBe('小鳥遊')
+
+    expect(
+      resolveContextSurface({
+        activeGroup: null,
+        preferRawSelection: false,
+        lookupContext: null,
+        rawQuery: '魔導書',
+      })
+    ).toBe('魔導書')
   })
 })
 

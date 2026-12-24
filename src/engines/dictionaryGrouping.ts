@@ -1,4 +1,4 @@
-import type { DictEntry, DictLookupResult, GlobalVocab } from '@/types/models'
+import type { DictEntry, DictLookupResult, GlobalVocab, VocabLookupContext } from '@/types/models'
 import { hasKanji, katakanaToHiragana } from '@/engines/highlightLayer'
 
 export interface GroupedDictWord {
@@ -253,4 +253,81 @@ export function resolveVocabSaveTarget(params: {
     surfaceForms,
     glossSummary,
   }
+}
+
+/**
+ * Finds the first non-empty candidate substring inside `sentence`, preserving
+ * caller priority order (e.g., exact inflected `contextSurface`, then `lemma`,
+ * then `surfaceForms` sorted longest-first).
+ */
+export function findContextMatchRange(
+  sentence: string,
+  candidates: Array<string | null | undefined>
+): { start: number; end: number } | null {
+  if (!sentence) return null
+  for (const raw of candidates) {
+    const candidate = raw?.trim()
+    if (!candidate) continue
+    const idx = sentence.indexOf(candidate)
+    if (idx >= 0) {
+      return { start: idx, end: idx + candidate.length }
+    }
+  }
+  return null
+}
+
+/**
+ * Picks the exact surface form that appeared in the reading sentence so
+ * `Shift + Hover` stores the matched dictionary surface (e.g. `木漏れ日`)
+ * instead of the raw 16-character hover slice.
+ */
+export function resolveContextSurface(params: {
+  activeGroup: GroupedDictWord | null
+  preferRawSelection: boolean
+  lookupContext?: VocabLookupContext | null
+  rawQuery: string
+}): string {
+  const { activeGroup, preferRawSelection, lookupContext, rawQuery } = params
+  if (activeGroup && !preferRawSelection) {
+    return (
+      activeGroup.matchedSurface.trim() ||
+      lookupContext?.surface.trim() ||
+      rawQuery.trim()
+    )
+  }
+  return lookupContext?.surface.trim() || rawQuery.trim()
+}
+
+/**
+ * Parses a JMdict cross-reference definition like `"⟶ よじ登る"`, `"→ 行く (ゆく)"`,
+ * `"⟶ 鍼医 （ はりい ）"`, or `"→ 攀じ登る【よじのぼる】"` into a clickable lookup
+ * target and display label.
+ */
+export function parseCrossReferenceDefinition(
+  definition: string
+): { target: string; label: string } | null {
+  const trimmed = definition.trim()
+  const match = /^[⟶→⇒➔➜➞]\s*/.exec(trimmed)
+  if (!match) return null
+  const rest = trimmed.slice(match[0].length).trim()
+  if (!rest) return null
+
+  const pairs: Array<[string, string]> = [
+    ['(', ')'],
+    ['（', '）'],
+    ['【', '】'],
+  ]
+  for (const [open, close] of pairs) {
+    if (rest.endsWith(close)) {
+      const openIdx = rest.lastIndexOf(open)
+      if (openIdx > 0) {
+        const prefix = rest.slice(0, openIdx).trim()
+        if (prefix) {
+          return { target: prefix, label: trimmed }
+        }
+      }
+    }
+  }
+
+  return { target: rest, label: trimmed }
 }

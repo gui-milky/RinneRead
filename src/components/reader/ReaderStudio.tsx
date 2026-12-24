@@ -180,8 +180,14 @@ export function ReaderStudio() {
   const [activeRightDrawer, setActiveRightDrawer] = useState<'none' | 'menu' | 'search'>('none')
   const [activeSelection, setActiveSelection] = useState<ActiveSelection | null>(null)
   const [inspectedImage, setInspectedImage] = useState<InspectedImage | null>(null)
-  const { dictLookup, dictLoading, dictPopoverAnchor, lookupWord, closeDictPopover } =
-    useDictionaryLookup()
+  const {
+    dictLookup,
+    dictLoading,
+    dictPopoverAnchor,
+    dictLookupContext,
+    lookupWord,
+    closeDictPopover,
+  } = useDictionaryLookup()
 
   const activeBook = useMemo(
     () => books.find((b) => b.bookHash === activeBookHash) ?? null,
@@ -965,7 +971,14 @@ export function ReaderStudio() {
           activeVocabHoverLemmaRef.current = ''
           popoverModeRef.current = 'pinned'
           setLookupFromSelection(true)
-          lookupWord(selectedText, rect)
+          lookupWord(selectedText, rect, {
+            sentence,
+            surface: selectedText,
+            bookHash: activeBookRef.current?.bookHash ?? null,
+            bookTitle: activeBookRef.current?.title ?? null,
+            chapterTitle: currentChapterRef.current || null,
+            cfiRange: cfi || null,
+          })
         } else {
           closeAllDictionary(false)
         }
@@ -1029,9 +1042,25 @@ export function ReaderStudio() {
             right: frameRect.left + rangeRect.right - canvasRect.left,
           }
 
+          const contextRange = hoverRange ?? caretRange
+          const sentence = extractSurroundingSentence(contextRange)
+          let cfiRange: string | null = null
+          try {
+            cfiRange = view.getCFI(index, contextRange) || null
+          } catch {
+            cfiRange = null
+          }
+
           popoverModeRef.current = 'pinned'
           setLookupFromSelection(false)
-          lookupWord(query, rect)
+          lookupWord(query, rect, {
+            sentence,
+            surface: tok?.surface || query,
+            bookHash: activeBookRef.current?.bookHash ?? null,
+            bookTitle: activeBookRef.current?.title ?? null,
+            chapterTitle: currentChapterRef.current || null,
+            cfiRange,
+          })
           return
         }
 
@@ -1138,9 +1167,27 @@ export function ReaderStudio() {
           activeVocabHoverKeyRef.current = hoverKey
           activeVocabHoverLemmaRef.current = hit.vocab.lemma
           activeVocabAnchorRectRef.current = rect
+          const spanRange = offsetsToRange(doc, chapterMeta.segments, hit.span.start, hit.span.end)
+          const sentence = spanRange ? extractSurroundingSentence(spanRange) : ''
+          let cfiRange: string | null = null
+          if (spanRange) {
+            try {
+              cfiRange = view.getCFI(index, spanRange) || null
+            } catch {
+              cfiRange = null
+            }
+          }
+
           popoverModeRef.current = 'vocab-hover'
           setLookupFromSelection(false)
-          lookupWord(hit.vocab.lemma, rect)
+          lookupWord(hit.vocab.lemma, rect, {
+            sentence,
+            surface: hit.span.surface,
+            bookHash: activeBookRef.current?.bookHash ?? null,
+            bookTitle: activeBookRef.current?.title ?? null,
+            chapterTitle: currentChapterRef.current || null,
+            cfiRange,
+          })
         }
 
         if (delayMs === 0) {
@@ -1888,7 +1935,14 @@ export function ReaderStudio() {
                 activeVocabHoverLemmaRef.current = ''
                 popoverModeRef.current = 'pinned'
                 setLookupFromSelection(true)
-                lookupWord(txt, activeSelection.rect)
+                lookupWord(txt, activeSelection.rect, {
+                  sentence: activeSelection.sentence,
+                  surface: activeSelection.text,
+                  bookHash: activeBook.bookHash,
+                  bookTitle: activeBook.title,
+                  chapterTitle: activeSelection.chapterTitle,
+                  cfiRange: activeSelection.cfi || null,
+                })
               }}
               onOpenNote={() => {
                 closeAllDictionary(false)
@@ -1919,6 +1973,7 @@ export function ReaderStudio() {
             <DictionaryPopover
               containerRef={popoverRef}
               lookup={dictLookup}
+              lookupContext={dictLookupContext}
               loading={dictLoading}
               isExplicitSelection={lookupFromSelection}
               position={floatingLayout.popover}
@@ -1947,7 +2002,7 @@ export function ReaderStudio() {
               }}
               onLookup={(q) => {
                 setLookupFromSelection(true)
-                lookupWord(q)
+                lookupWord(q, undefined, null)
               }}
               onClose={() => closeAllDictionary(true)}
             />
