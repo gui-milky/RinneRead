@@ -1,12 +1,13 @@
 import { useEffect, useRef, useState } from 'react'
-import { Search, Copy, StickyNote, BookOpenText, X, Check } from 'lucide-react'
+import { Search, Copy, StickyNote, BookOpenText, Trash2, X, Check } from 'lucide-react'
 import { NOTE_COLORS, NOTE_COLOR_ORDER } from '@/theme/appearance'
-import type { ActiveSelection, NoteColor } from '@/types/models'
+import type { ActiveSelection, Note, NoteColor, UpdateNoteInput } from '@/types/models'
 
 interface SelectionToolbarProps {
   selection: ActiveSelection
   bookHash: string
-  position?: { top: number; left: number }
+  existingNote?: Note | null
+  position?: { top: number; left: number; right?: number }
   popoverPosition?: {
     top: number
     bottom?: number
@@ -22,6 +23,8 @@ interface SelectionToolbarProps {
     color: NoteColor
     tags: string[]
   }) => Promise<void>
+  onUpdateNote: (payload: UpdateNoteInput) => Promise<void>
+  onDeleteNote: (id: string) => Promise<void>
   onSearch: (text: string) => void
   onLookup: (text: string) => void
   onOpenNote?: () => void
@@ -33,37 +36,42 @@ interface SelectionToolbarProps {
 /**
  * Persistent Non-Hiding Selection Toolbar.
  * Stays visibly anchored above or beside the Floating Dictionary Popover.
- * When saving a note:
- *  - Selected text is saved as the Card Title (`highlightText`).
- *  - Surrounding sentence is saved directly underneath in the Grey Line (`quotedLine`).
+ * When saving a note, the exact selected EPUB passage (`highlightText`) is stored read-only
+ * alongside the user's personal note, color, and tags.
  */
 export function SelectionToolbar({
   selection,
+  existingNote = null,
   position,
   popoverPosition,
   dictionaryOpen,
   onSaveNote,
+  onUpdateNote,
+  onDeleteNote,
   onSearch,
   onLookup,
   onOpenNote,
   onClose,
 }: SelectionToolbarProps) {
   const [composerOpen, setComposerOpen] = useState(false)
-  const [selectedColor, setSelectedColor] = useState<NoteColor>('sakura')
-  const [titleText, setTitleText] = useState(selection.text)
-  const [greyLineText, setGreyLineText] = useState(selection.sentence)
-  const [noteBody, setNoteBody] = useState('')
-  const [tagsRaw, setTagsRaw] = useState('')
+  const [selectedColor, setSelectedColor] = useState<NoteColor>(existingNote?.color ?? 'sakura')
+  const [noteBody, setNoteBody] = useState(existingNote?.noteBody ?? '')
+  const [tagsRaw, setTagsRaw] = useState(existingNote ? existingNote.tags.join(', ') : '')
   const [copied, setCopied] = useState(false)
   const noteBodyRef = useRef<HTMLTextAreaElement | null>(null)
 
   useEffect(() => {
-    setTitleText(selection.text)
-    setGreyLineText(selection.sentence)
-    setNoteBody('')
-    setTagsRaw('')
+    setSelectedColor(existingNote?.color ?? 'sakura')
+    setNoteBody(existingNote?.noteBody ?? '')
+    setTagsRaw(existingNote ? existingNote.tags.join(', ') : '')
     setComposerOpen(false)
-  }, [selection.cfi, selection.text, selection.sentence])
+  }, [
+    selection.cfi,
+    selection.text,
+    selection.sentence,
+    existingNote?.id,
+    existingNote?.updatedAt,
+  ])
 
   useEffect(() => {
     if (dictionaryOpen) {
@@ -79,6 +87,16 @@ export function SelectionToolbar({
 
   const quickHighlight = async (color: NoteColor) => {
     setSelectedColor(color)
+    if (existingNote) {
+      if (existingNote.color !== color) {
+        await onUpdateNote({
+          id: existingNote.id,
+          color,
+        })
+      }
+      onClose()
+      return
+    }
     await onSaveNote({
       highlightText: selection.text,
       quotedLine: selection.sentence,
@@ -95,13 +113,28 @@ export function SelectionToolbar({
       .split(/[,、\s]+/)
       .map((t) => t.replace(/^#/, '').trim())
       .filter(Boolean)
-    await onSaveNote({
-      highlightText: titleText.trim() || selection.text,
-      quotedLine: greyLineText.trim() || selection.sentence,
-      noteBody: noteBody.trim(),
-      color: selectedColor,
-      tags,
-    })
+    if (existingNote) {
+      await onUpdateNote({
+        id: existingNote.id,
+        noteBody: noteBody.trim(),
+        color: selectedColor,
+        tags,
+      })
+    } else {
+      await onSaveNote({
+        highlightText: selection.text,
+        quotedLine: selection.sentence,
+        noteBody: noteBody.trim(),
+        color: selectedColor,
+        tags,
+      })
+    }
+    onClose()
+  }
+
+  const handleDeleteNote = async () => {
+    if (!existingNote) return
+    await onDeleteNote(existingNote.id)
     onClose()
   }
 
@@ -114,13 +147,18 @@ export function SelectionToolbar({
   // Clamp toolbar horizontally inside center viewport
   const topPx = position?.top ?? Math.max(12, selection.rect.top - 56)
   const leftPx = position?.left ?? Math.max(16, selection.rect.left)
+  const rightPx = position?.right
 
   return (
     <>
       <div
         data-reader-overlay="true"
         className="absolute z-[45] select-none"
-        style={{ top: `${topPx}px`, left: `${leftPx}px`, maxWidth: 'min(460px, calc(100% - 24px))' }}
+        style={{
+          top: `${topPx}px`,
+          ...(rightPx !== undefined ? { right: `${rightPx}px` } : { left: `${leftPx}px` }),
+          maxWidth: 'min(460px, calc(100% - 24px))',
+        }}
         onMouseDown={(e) => e.stopPropagation()}
       >
         {/* Main Compact Toolbar (Never hidden by dictionary lookups!) */}
@@ -174,8 +212,8 @@ export function SelectionToolbar({
             backgroundColor: composerOpen ? 'var(--accent-soft)' : 'transparent',
             color: composerOpen ? 'var(--accent-deep)' : 'var(--ink-primary)',
           }}
-          aria-label="Add note"
-          title="Add note"
+          aria-label={existingNote ? 'Edit note' : 'Add note'}
+          title={existingNote ? 'Edit note' : 'Add note'}
         >
           <StickyNote className="w-3.5 h-3.5" />
         </button>
@@ -243,49 +281,44 @@ export function SelectionToolbar({
             overscrollBehavior: 'contain',
           }}
         >
-          <div>
-            <label className="block text-[10px] font-medium uppercase tracking-wider mb-1" style={{ color: 'var(--ink-tertiary)' }}>
-              Note Title (shown in Grid preview)
-            </label>
-            <input
-              type="text"
-              value={titleText}
-              onChange={(e) => setTitleText(e.target.value)}
-              className="w-full px-2.5 py-1.5 rounded-ui-control text-sm font-semibold border outline-none"
-              style={{
-                backgroundColor: 'var(--bg-surface)',
-                borderColor: 'var(--border-subtle)',
-                color: 'var(--ink-primary)',
-              }}
-            />
+          {/* Read-Only Saved Passage */}
+          <div
+            className="rounded-ui-control px-3 py-2 border-l-3 space-y-tight"
+            style={{
+              backgroundColor: NOTE_COLORS[selectedColor].badgeBg,
+              borderLeftColor: NOTE_COLORS[selectedColor].border,
+            }}
+          >
+            <div
+              className="text-[10px] font-medium uppercase tracking-wider"
+              style={{ color: NOTE_COLORS[selectedColor].badgeText }}
+            >
+              Saved Passage
+            </div>
+            <blockquote
+              className="m-0 max-h-28 overflow-y-auto text-xs leading-relaxed whitespace-pre-wrap break-words select-text"
+              style={{ color: 'var(--ink-primary)' }}
+            >
+              {existingNote?.highlightText ?? selection.text}
+            </blockquote>
           </div>
 
-          {/* Grey Line Preview */}
-          <div>
-            <label className="block text-[10px] font-medium uppercase tracking-wider mb-1" style={{ color: 'var(--ink-tertiary)' }}>
-              Surrounding Sentence (Grey Line)
+          <div className="space-y-tight">
+            <label
+              htmlFor="reader-note-body"
+              className="block text-[11px] font-medium"
+              style={{ color: 'var(--ink-secondary)' }}
+            >
+              Personal Note
             </label>
-            <textarea
-              rows={2}
-              value={greyLineText}
-              onChange={(e) => setGreyLineText(e.target.value)}
-              className="w-full px-2.5 py-1.5 rounded-ui-control text-xs border-l-3 outline-none resize-y"
-              style={{
-                backgroundColor: 'var(--bg-grey-line)',
-                borderLeftColor: NOTE_COLORS[selectedColor].border,
-                color: 'var(--ink-secondary)',
-              }}
-            />
-          </div>
-
-          <div>
             <textarea
               ref={noteBodyRef}
-              rows={2}
+              id="reader-note-body"
+              rows={3}
               value={noteBody}
               onChange={(e) => setNoteBody(e.target.value)}
               placeholder="Write grammar notes, translation, or thoughts…"
-              className="w-full px-2.5 py-1.5 rounded-ui-control text-xs border outline-none resize-y"
+              className="w-full px-2.5 py-1.5 rounded-ui-control text-xs border outline-none resize-y leading-relaxed"
               style={{
                 backgroundColor: 'var(--bg-surface)',
                 borderColor: 'var(--border-subtle)',
@@ -294,30 +327,48 @@ export function SelectionToolbar({
             />
           </div>
 
-          <div className="flex items-center justify-between gap-2">
+          <div className="space-y-field">
             <input
               type="text"
               value={tagsRaw}
               onChange={(e) => setTagsRaw(e.target.value)}
               placeholder="Tags (comma-separated)…"
-              className="flex-1 px-2 py-1 rounded-ui-control text-[11px] border outline-none"
+              className="w-full px-2.5 py-1.5 rounded-ui-control text-[11px] border outline-none"
               style={{
                 backgroundColor: 'var(--bg-surface)',
                 borderColor: 'var(--border-subtle)',
                 color: 'var(--ink-primary)',
               }}
             />
-            <button
-              type="submit"
-              className="px-3.5 py-1.5 rounded-ui-control text-xs font-medium border cursor-pointer"
-              style={{
-                backgroundColor: NOTE_COLORS[selectedColor].badgeBg,
-                borderColor: NOTE_COLORS[selectedColor].border,
-                color: NOTE_COLORS[selectedColor].badgeText,
-              }}
+            <div
+              className={`flex items-center gap-2 ${existingNote ? 'justify-between' : 'justify-end'}`}
             >
-              Save Note
-            </button>
+              {existingNote && (
+                <button
+                  type="button"
+                  onClick={handleDeleteNote}
+                  className="px-2.5 py-1.5 rounded-ui-control text-xs flex items-center gap-1 border cursor-pointer opacity-75 hover:opacity-100"
+                  style={{
+                    borderColor: 'var(--border-subtle)',
+                    color: 'var(--ink-secondary)',
+                  }}
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  <span>Delete</span>
+                </button>
+              )}
+              <button
+                type="submit"
+                className="px-3.5 py-1.5 rounded-ui-control text-xs font-medium border cursor-pointer"
+                style={{
+                  backgroundColor: 'var(--accent-soft)',
+                  borderColor: 'var(--accent)',
+                  color: 'var(--accent-deep)',
+                }}
+              >
+                {existingNote ? 'Save Changes' : 'Save Note'}
+              </button>
+            </div>
           </div>
         </form>
       )}

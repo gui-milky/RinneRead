@@ -1,10 +1,5 @@
 import type { FuriganaMode, ReaderTheme } from '@/types/models'
-import {
-  THEMES,
-  type ThemeReaderTokens,
-  type VocabHighlightKind,
-  type VocabHighlightStyle,
-} from '@/theme/appearance'
+import { THEMES, type ThemeReaderTokens } from '@/theme/appearance'
 
 /**
  * Maps Unicode Vertical Presentation Forms (U+FE10–FE1F, U+FE30–FE4F) back to
@@ -71,30 +66,6 @@ export const THEME_PALETTES: Record<ReaderTheme, ThemeReaderTokens> = {
   dark: THEMES.dark.reader,
 }
 
-function buildVocabHighlightRules(
-  vocabHighlights: Record<VocabHighlightKind, VocabHighlightStyle>
-): string {
-  const entries = Object.entries(vocabHighlights)
-  const makeRule = (selectorPrefix: string) =>
-    entries
-      .map(
-        ([kind, style]) => `${selectorPrefix}${kind}) {
-  background-color: ${style.bg};
-}`
-      )
-      .join('\n\n')
-
-  const rubyRules = entries
-    .map(
-      ([kind, style]) => `ruby.rinneread-vocab-${kind} {
-  background-color: ${style.bg};
-}`
-    )
-    .join('\n\n')
-
-  return `${makeRule('::highlight(rinneread-vocab-')}\n\n${rubyRules}`
-}
-
 /**
  * Generates the stylesheet injected into foliate-js chapter iframes.
  * Handles:
@@ -102,11 +73,9 @@ function buildVocabHighlightRules(
  *  - Un-squashing tcy (縦中横 text-combine-upright)
  *  - Serif Japanese typography & paper/sepia/dark palette
  *  - Furigana display modes (show / hide / hover / hide_known)
- *  - CSS Custom Highlight API styles for Global Vocabulary List
  */
 export function buildReaderStylesheet(opts: ReaderStyleOptions): string {
   const pal = THEME_PALETTES[opts.theme]
-  const hoverBg = pal.vocabHoverBg
 
   const ltrBlock = opts.forceLtr
     ? `
@@ -232,17 +201,6 @@ svg[data-rinneread-zoomable="1"] {
 }
 
 ${furiganaBlock}
-
-/* Global Vocabulary List — Hybrid CSS Custom Highlight API + <ruby> classes */
-${buildVocabHighlightRules(pal.vocabHighlights)}
-
-::highlight(rinneread-vocab-hover) {
-  background-color: ${hoverBg};
-}
-
-ruby.rinneread-vocab-hover {
-  background-color: ${hoverBg};
-}
 
 ruby rt {
   background-color: transparent !important;

@@ -101,9 +101,9 @@ pub struct Note {
     pub book_title: Option<String>,
     pub cfi_range: String,
     pub chapter_title: Option<String>,
-    /// Exact selected text — shown as the Card Title (and ONLY thing shown in grid preview).
+    /// Exact selected passage from the EPUB (immutable after creation).
     pub highlight_text: String,
-    /// Surrounding Japanese sentence — saved underneath Title in the grey line.
+    /// Legacy/internal surrounding sentence snapshot captured on creation.
     pub quoted_line: String,
     /// User's personal note / grammar explanation.
     pub note_body: String,
@@ -131,8 +131,6 @@ pub struct CreateNoteInput {
 #[serde(rename_all = "camelCase")]
 pub struct UpdateNoteInput {
     pub id: String,
-    pub highlight_text: Option<String>,
-    pub quoted_line: Option<String>,
     pub note_body: Option<String>,
     pub color: Option<String>,
     pub tags: Option<Vec<String>>,

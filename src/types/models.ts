@@ -95,9 +95,9 @@ export interface Note {
   bookTitle: string | null
   cfiRange: string
   chapterTitle: string | null
-  /** Exact selected text — displayed as the Note Card Title (and ONLY thing shown in grid preview). */
+  /** Exact selected passage from the EPUB (immutable after creation). */
   highlightText: string
-  /** Surrounding Japanese sentence — displayed directly underneath the Title in the grey line. */
+  /** Legacy/internal surrounding sentence snapshot captured on creation. */
   quotedLine: string
   /** Personal commentary / grammar explanation. */
   noteBody: string
@@ -120,8 +120,6 @@ export interface CreateNoteInput {
 
 export interface UpdateNoteInput {
   id: string
-  highlightText?: string
-  quotedLine?: string
   noteBody?: string
   color?: NoteColor
   tags?: string[]
@@ -273,4 +271,5 @@ export interface ActiveSelection {
   cfi: string
   chapterTitle: string | null
   rect: { top: number; left: number; bottom: number; right: number }
+  noteId?: string | null
 }

@@ -9,6 +9,7 @@ import {
   FileJson,
   Sparkles,
   Check,
+  Copy,
 } from 'lucide-react'
 import { useNotes } from '@/state/NotesContext'
 import { useLibrary } from '@/state/LibraryContext'
@@ -26,27 +27,6 @@ import { sanitizeEpubLabel } from '@/engines/epubLabel'
 import { NOTE_COLORS, NOTE_COLOR_ORDER } from '@/theme/appearance'
 import type { Note, NoteColor } from '@/types/models'
 
-function renderHighlightedSentence(sentence: string, title: string) {
-  if (!title.trim()) return sentence
-  const idx = sentence.indexOf(title)
-  if (idx < 0) return sentence
-  return (
-    <>
-      {sentence.slice(0, idx)}
-      <mark
-        className="px-0.5 rounded font-medium"
-        style={{
-          backgroundColor: 'var(--pastel-honey-soft)',
-          color: 'var(--ink-primary)',
-        }}
-      >
-        {sentence.slice(idx, idx + title.length)}
-      </mark>
-      {sentence.slice(idx + title.length)}
-    </>
-  )
-}
-
 export function NotesGridHub() {
   const { notes, updateNote, deleteNote } = useNotes()
   const { books } = useLibrary()
@@ -59,16 +39,16 @@ export function NotesGridHub() {
   const [filterColor, setFilterColor] = useState<NoteColor | 'all'>('all')
   const [activeNote, setActiveNote] = useState<Note | null>(null)
 
-  // Editable fields inside native <dialog> detail view
-  const [editTitle, setEditTitle] = useState('')
-  const [editGreyLine, setEditGreyLine] = useState('')
+  // Editable fields inside native <dialog> detail view (saved passage is read-only)
   const [editBody, setEditBody] = useState('')
   const [editColor, setEditColor] = useState<NoteColor>('sakura')
   const [editTags, setEditTags] = useState('')
   const [savedPing, setSavedPing] = useState(false)
+  const [copiedPassage, setCopiedPassage] = useState(false)
 
   const detailDialogRef = useRef<HTMLDialogElement | null>(null)
   const exportDialogRef = useRef<HTMLDialogElement | null>(null)
+  const noteBodyRef = useRef<HTMLTextAreaElement | null>(null)
 
   const filteredNotes = useMemo(() => {
     const q = globalSearchQuery.trim().toLowerCase()
@@ -78,8 +58,9 @@ export function NotesGridHub() {
       if (!q) return true
       return (
         n.highlightText.toLowerCase().includes(q) ||
-        n.quotedLine.toLowerCase().includes(q) ||
         n.noteBody.toLowerCase().includes(q) ||
+        (n.bookTitle ?? '').toLowerCase().includes(q) ||
+        (n.chapterTitle ?? '').toLowerCase().includes(q) ||
         n.tags.some((t) => t.toLowerCase().includes(q))
       )
     })
@@ -87,22 +68,30 @@ export function NotesGridHub() {
 
   const openNoteDetail = (note: Note) => {
     setActiveNote(note)
-    setEditTitle(note.highlightText)
-    setEditGreyLine(note.quotedLine)
     setEditBody(note.noteBody)
     setEditColor(note.color)
     setEditTags(note.tags.join(', '))
     setSavedPing(false)
+    setCopiedPassage(false)
     requestAnimationFrame(() => {
       if (detailDialogRef.current && !detailDialogRef.current.open) {
         detailDialogRef.current.showModal()
       }
+      noteBodyRef.current?.focus({ preventScroll: true })
     })
   }
 
   const closeDetail = () => {
     detailDialogRef.current?.close()
     setActiveNote(null)
+    setCopiedPassage(false)
+  }
+
+  const handleCopyPassage = async () => {
+    if (!activeNote) return
+    await navigator.clipboard.writeText(activeNote.highlightText)
+    setCopiedPassage(true)
+    window.setTimeout(() => setCopiedPassage(false), 1200)
   }
 
   // Fallback light-dismiss for browsers without native dialog closedby
@@ -146,8 +135,6 @@ export function NotesGridHub() {
       .filter(Boolean)
     const updated = await updateNote({
       id: activeNote.id,
-      highlightText: editTitle.trim() || activeNote.highlightText,
-      quotedLine: editGreyLine.trim() || activeNote.quotedLine,
       noteBody: editBody,
       color: editColor,
       tags,
@@ -254,7 +241,7 @@ export function NotesGridHub() {
           </div>
         </div>
 
-        {/* Notes Grid — PREVIEW SHOWS ONLY TITLE (per user specification!) */}
+        {/* Notes Grid — Compact two-part cards: Saved Passage + optional Personal Note preview */}
         {filteredNotes.length === 0 ? (
           <div
             className="rounded-ui-card border border-dashed p-14 text-center"
@@ -263,21 +250,22 @@ export function NotesGridHub() {
               borderColor: 'var(--border-strong)',
             }}
           >
-            <p className="text-base mb-1">まだ保存されたノートがありません</p>
+            <p className="text-base mb-1">No saved notes yet</p>
             <p className="text-xs" style={{ color: 'var(--ink-secondary)' }}>
-              Highlight any phrase while reading to save its Title and surrounding Grey-Line sentence here.
+              Highlight any passage while reading to save it and add your personal notes here.
             </p>
           </div>
         ) : (
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-4">
             {filteredNotes.map((note) => {
               const palette = NOTE_COLORS[note.color] ?? NOTE_COLORS.sakura
+              const personalNotePreview = note.noteBody.trim()
               return (
                 <button
                   key={note.id}
                   type="button"
                   onClick={() => openNoteDetail(note)}
-                  className="group text-left rounded-ui-card p-card border transition-all hover:-translate-y-0.5 hover:shadow-md cursor-pointer relative overflow-hidden min-h-[112px] flex items-center"
+                  className="group text-left rounded-ui-card p-card border interactive-card cursor-pointer relative overflow-hidden min-h-[112px] flex flex-col justify-start gap-2.5"
                   style={{
                     backgroundColor: 'var(--bg-elevated)',
                     borderColor: 'var(--border-subtle)',
@@ -290,10 +278,28 @@ export function NotesGridHub() {
                     style={{ backgroundColor: palette.swatch }}
                   />
 
-                  {/* Title ONLY in Preview State */}
-                  <h2 className="pl-2 text-lg font-semibold leading-snug line-clamp-3">
+                  {/* Saved Passage */}
+                  <p
+                    className={`pl-2 text-[15px] font-medium leading-relaxed ${
+                      personalNotePreview ? 'line-clamp-3' : 'line-clamp-4'
+                    }`}
+                    style={{ color: 'var(--ink-primary)' }}
+                  >
                     {note.highlightText}
-                  </h2>
+                  </p>
+
+                  {/* Personal Note Preview (shown when present) */}
+                  {personalNotePreview && (
+                    <p
+                      className="pl-2 pt-2 border-t text-xs leading-relaxed line-clamp-2 w-full"
+                      style={{
+                        borderColor: 'var(--border-subtle)',
+                        color: 'var(--ink-secondary)',
+                      }}
+                    >
+                      {personalNotePreview}
+                    </p>
+                  )}
                 </button>
               )
             })}
@@ -301,187 +307,222 @@ export function NotesGridHub() {
         )}
       </div>
 
-      {/* EXPANDED NOTE DETAIL DIALOG: Title + Grey Line (Surrounding Sentence) + Personal Note */}
+      {/* EXPANDED NOTE DETAIL DIALOG: Clean Header + Read-Only Saved Passage + Personal Note */}
       <dialog
         ref={detailDialogRef}
         aria-labelledby="note-detail-title"
         {...({ closedby: 'any' } as Record<string, string>)}
-        onClose={() => setActiveNote(null)}
+        onClose={() => {
+          setActiveNote(null)
+          setCopiedPassage(false)
+        }}
         className="w-full"
       >
-        {activeNote && (
-          <form onSubmit={handleSaveDetail} className="p-modal space-y-section">
-            <div className="flex items-start justify-between gap-3">
-              <div className="flex-1 min-w-0">
-                <div className="flex items-center gap-2 mb-1.5 text-[11px]" style={{ color: 'var(--ink-tertiary)' }}>
-                  <span className="truncate">{sanitizeEpubLabel(activeNote.bookTitle) || 'Book'}</span>
-                  {sanitizeEpubLabel(activeNote.chapterTitle) && (
-                    <>
-                      <span>·</span>
-                      <span className="truncate">{sanitizeEpubLabel(activeNote.chapterTitle)}</span>
-                    </>
+        {activeNote && (() => {
+          const bookLabel = sanitizeEpubLabel(activeNote.bookTitle) || 'Note'
+          const chapterLabel = sanitizeEpubLabel(activeNote.chapterTitle)
+          return (
+            <form onSubmit={handleSaveDetail} className="p-modal space-y-section">
+              <div className="flex items-start justify-between gap-3">
+                <div className="flex-1 min-w-0">
+                  <h1
+                    id="note-detail-title"
+                    className="text-base font-semibold leading-snug truncate"
+                    style={{ color: 'var(--ink-primary)' }}
+                    title={bookLabel}
+                  >
+                    {bookLabel}
+                  </h1>
+                  {chapterLabel && (
+                    <p
+                      className="text-xs truncate mt-0.5"
+                      style={{ color: 'var(--ink-tertiary)' }}
+                      title={chapterLabel}
+                    >
+                      {chapterLabel}
+                    </p>
                   )}
                 </div>
-                <h1 id="note-detail-title" className="sr-only">
-                  {activeNote.highlightText}
-                </h1>
-                {/* Editable Title (Selected Text) */}
-                <input
-                  type="text"
-                  value={editTitle}
-                  onChange={(e) => setEditTitle(e.target.value)}
-                  className="w-full text-2xl font-bold bg-transparent border-b border-transparent focus:border-[var(--border-strong)] outline-none pb-1"
+
+                <button
+                  type="button"
+                  onClick={closeDetail}
+                  aria-label="Close note detail"
+                  className="p-1.5 rounded-lg hover:opacity-80 cursor-pointer shrink-0"
+                  style={{ color: 'var(--ink-tertiary)' }}
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              {/* Read-Only Saved Passage Quote Box */}
+              <div
+                className="rounded-ui-control p-panel border-l-4 space-y-field"
+                style={{
+                  backgroundColor: NOTE_COLORS[editColor].badgeBg,
+                  borderLeftColor: NOTE_COLORS[editColor].border,
+                }}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span
+                    className="text-[10px] uppercase tracking-wider font-medium"
+                    style={{ color: NOTE_COLORS[editColor].badgeText }}
+                  >
+                    Saved Passage
+                  </span>
+                  <button
+                    type="button"
+                    onClick={handleCopyPassage}
+                    aria-label="Copy saved passage"
+                    title="Copy saved passage"
+                    className="px-2 py-0.5 rounded-md text-[11px] flex items-center gap-1 cursor-pointer hover:opacity-80"
+                    style={{ color: NOTE_COLORS[editColor].badgeText }}
+                  >
+                    {copiedPassage ? (
+                      <>
+                        <Check className="w-3 h-3" />
+                        <span>Copied</span>
+                      </>
+                    ) : (
+                      <>
+                        <Copy className="w-3 h-3" />
+                        <span>Copy</span>
+                      </>
+                    )}
+                  </button>
+                </div>
+                <blockquote
+                  className="m-0 max-h-48 overflow-y-auto text-[15px] leading-relaxed whitespace-pre-wrap break-words select-text"
                   style={{ color: 'var(--ink-primary)' }}
+                >
+                  {activeNote.highlightText}
+                </blockquote>
+              </div>
+
+              {/* Personal Note Editor */}
+              <div className="space-y-field">
+                <label
+                  htmlFor="detail-note-body"
+                  className="block text-[11px] font-medium"
+                  style={{ color: 'var(--ink-secondary)' }}
+                >
+                  Personal Note
+                </label>
+                <textarea
+                  ref={noteBodyRef}
+                  id="detail-note-body"
+                  rows={4}
+                  value={editBody}
+                  onChange={(e) => setEditBody(e.target.value)}
+                  placeholder="Add grammar explanation, nuance, or translation…"
+                  className="w-full p-3 rounded-ui-control text-sm border outline-none resize-y leading-relaxed"
+                  style={{
+                    backgroundColor: 'var(--bg-surface)',
+                    borderColor: 'var(--border-subtle)',
+                    color: 'var(--ink-primary)',
+                  }}
                 />
               </div>
 
-              <button
-                type="button"
-                onClick={closeDetail}
-                aria-label="Close note detail"
-                className="p-1.5 rounded-lg hover:opacity-80 cursor-pointer"
-                style={{ color: 'var(--ink-tertiary)' }}
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-
-            {/* THE GREY LINE — Surrounding Sentence directly underneath the Title */}
-            <div
-              className="rounded-ui-control p-panel border-l-4 space-y-field"
-              style={{
-                backgroundColor: 'var(--bg-grey-line)',
-                borderLeftColor: NOTE_COLORS[editColor].border,
-              }}
-            >
-              <div className="text-[10px] uppercase tracking-wider font-medium" style={{ color: 'var(--ink-tertiary)' }}>
-                Surrounding Sentence
-              </div>
-              <p className="text-sm leading-loose" style={{ color: 'var(--ink-primary)' }}>
-                {renderHighlightedSentence(editGreyLine, editTitle)}
-              </p>
-            </div>
-
-            {/* Personal Note Editor */}
-            <div className="space-y-field">
-              <label
-                htmlFor="detail-note-body"
-                className="block text-[11px] font-medium"
-                style={{ color: 'var(--ink-secondary)' }}
-              >
-                Personal Note
-              </label>
-              <textarea
-                id="detail-note-body"
-                rows={4}
-                value={editBody}
-                onChange={(e) => setEditBody(e.target.value)}
-                placeholder="Add grammar explanation, nuance, or translation…"
-                className="w-full p-3 rounded-ui-control text-sm border outline-none resize-y leading-relaxed"
-                style={{
-                  backgroundColor: 'var(--bg-surface)',
-                  borderColor: 'var(--border-subtle)',
-                  color: 'var(--ink-primary)',
-                }}
-              />
-            </div>
-
-            {/* Pastel Color & Tags */}
-            <div className="flex flex-wrap items-center justify-between gap-3">
-              <div className="flex items-center gap-1.5">
-                {NOTE_COLOR_ORDER.map((c) => (
-                  <button
-                    key={c}
-                    type="button"
-                    onClick={() => setEditColor(c)}
-                    className="w-6 h-6 rounded-full border cursor-pointer"
-                    style={{
-                      backgroundColor: NOTE_COLORS[c].swatch,
-                      borderColor: editColor === c ? 'var(--ink-primary)' : NOTE_COLORS[c].border,
-                    }}
-                    title={NOTE_COLORS[c].label}
-                  />
-                ))}
-              </div>
-              <input
-                type="text"
-                value={editTags}
-                onChange={(e) => setEditTags(e.target.value)}
-                placeholder="Tags (comma-separated)…"
-                className="flex-1 min-w-[180px] px-3 py-1.5 rounded-ui-control text-xs border outline-none"
-                style={{
-                  backgroundColor: 'var(--bg-surface)',
-                  borderColor: 'var(--border-subtle)',
-                }}
-              />
-            </div>
-
-            {/* Actions Footer */}
-            <div
-              className="pt-3 border-t flex items-center justify-between gap-2"
-              style={{ borderColor: 'var(--border-subtle)' }}
-            >
-              <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  onClick={() => {
-                    const hash = activeNote.bookHash
-                    const cfi = activeNote.cfiRange
-                    if (!books.some((b) => b.bookHash === hash)) {
-                      showToast('This book was removed from your library. Re-import the EPUB to open it.')
-                      return
-                    }
-                    closeDetail()
-                    openBook(hash, cfi)
+              {/* Pastel Color & Tags */}
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="flex items-center gap-1.5">
+                  {NOTE_COLOR_ORDER.map((c) => (
+                    <button
+                      key={c}
+                      type="button"
+                      onClick={() => setEditColor(c)}
+                      aria-label={NOTE_COLORS[c].label}
+                      aria-pressed={editColor === c}
+                      className="w-6 h-6 rounded-full border cursor-pointer"
+                      style={{
+                        backgroundColor: NOTE_COLORS[c].swatch,
+                        borderColor: editColor === c ? 'var(--ink-primary)' : NOTE_COLORS[c].border,
+                      }}
+                      title={NOTE_COLORS[c].label}
+                    />
+                  ))}
+                </div>
+                <input
+                  type="text"
+                  value={editTags}
+                  onChange={(e) => setEditTags(e.target.value)}
+                  placeholder="Tags (comma-separated)…"
+                  className="flex-1 min-w-[180px] px-3 py-1.5 rounded-ui-control text-xs border outline-none"
+                  style={{
+                    backgroundColor: 'var(--bg-surface)',
+                    borderColor: 'var(--border-subtle)',
                   }}
-                  className="px-3 py-1.5 rounded-ui-control text-xs font-medium flex items-center gap-1.5 border cursor-pointer"
+                />
+              </div>
+
+              {/* Actions Footer */}
+              <div
+                className="pt-3 border-t flex items-center justify-between gap-2"
+                style={{ borderColor: 'var(--border-subtle)' }}
+              >
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const hash = activeNote.bookHash
+                      const cfi = activeNote.cfiRange
+                      if (!books.some((b) => b.bookHash === hash)) {
+                        showToast('This book was removed from your library. Re-import the EPUB to open it.')
+                        return
+                      }
+                      closeDetail()
+                      openBook(hash, cfi)
+                    }}
+                    className="px-3 py-1.5 rounded-ui-control text-xs font-medium flex items-center gap-1.5 border cursor-pointer"
+                    style={{
+                      backgroundColor: 'var(--accent-soft)',
+                      borderColor: 'var(--accent)',
+                      color: 'var(--accent-deep)',
+                    }}
+                  >
+                    <ExternalLink className="w-3.5 h-3.5" />
+                    <span>Jump to Book</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      await deleteNote(activeNote.id)
+                      closeDetail()
+                    }}
+                    className="px-3 py-1.5 rounded-ui-control text-xs flex items-center gap-1 border cursor-pointer opacity-75 hover:opacity-100"
+                    style={{
+                      borderColor: 'var(--border-subtle)',
+                      color: 'var(--ink-secondary)',
+                    }}
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    <span>Delete</span>
+                  </button>
+                </div>
+
+                <button
+                  type="submit"
+                  className="px-4 py-1.5 rounded-ui-control text-xs font-medium flex items-center gap-1.5 border cursor-pointer"
                   style={{
                     backgroundColor: 'var(--accent-soft)',
                     borderColor: 'var(--accent)',
                     color: 'var(--accent-deep)',
                   }}
                 >
-                  <ExternalLink className="w-3.5 h-3.5" />
-                  <span>Jump to Book</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={async () => {
-                    await deleteNote(activeNote.id)
-                    closeDetail()
-                  }}
-                  className="px-3 py-1.5 rounded-ui-control text-xs flex items-center gap-1 border cursor-pointer opacity-75 hover:opacity-100"
-                  style={{
-                    borderColor: 'var(--border-subtle)',
-                    color: 'var(--ink-secondary)',
-                  }}
-                >
-                  <Trash2 className="w-3.5 h-3.5" />
-                  <span>Delete</span>
+                  {savedPing ? (
+                    <>
+                      <Check className="w-3.5 h-3.5" />
+                      <span>Saved</span>
+                    </>
+                  ) : (
+                    <span>Save Changes</span>
+                  )}
                 </button>
               </div>
-
-              <button
-                type="submit"
-                className="px-4 py-1.5 rounded-ui-control text-xs font-medium flex items-center gap-1.5 border cursor-pointer"
-                style={{
-                  backgroundColor: 'var(--accent-soft)',
-                  borderColor: 'var(--accent)',
-                  color: 'var(--accent-deep)',
-                }}
-              >
-                {savedPing ? (
-                  <>
-                    <Check className="w-3.5 h-3.5" />
-                    <span>Saved</span>
-                  </>
-                ) : (
-                  <span>Save Changes</span>
-                )}
-              </button>
-            </div>
-          </form>
-        )}
+            </form>
+          )
+        })()}
       </dialog>
 
       {/* EXPORT NOTES DIALOG (Native <dialog>) */}
@@ -508,8 +549,8 @@ export function NotesGridHub() {
           </div>
 
           <p className="text-xs" style={{ color: 'var(--ink-secondary)' }}>
-            Every exported entry preserves your Note Title, Grey-Line surrounding sentence, personal note,
-            book/chapter metadata, and tags.
+            Every exported entry preserves your saved passage, personal note, book/chapter metadata,
+            and tags.
           </p>
 
           <div className="grid grid-cols-1 gap-2">
@@ -523,7 +564,7 @@ export function NotesGridHub() {
               <div>
                 <div className="text-xs font-semibold">Markdown (.md)</div>
                 <div className="text-[11px]" style={{ color: 'var(--ink-tertiary)' }}>
-                  Obsidian & Notion ready with YAML frontmatter and grey-line blockquotes
+                  Obsidian & Notion ready with YAML frontmatter and passage blockquotes
                 </div>
               </div>
             </button>
@@ -553,7 +594,7 @@ export function NotesGridHub() {
               <div>
                 <div className="text-xs font-semibold">Anki Flashcards TSV (.tsv)</div>
                 <div className="text-[11px]" style={{ color: 'var(--ink-tertiary)' }}>
-                  Front = Note Title, Back = Note + Surrounding Sentence context
+                  Front = Saved Passage, Back = Personal Note
                 </div>
               </div>
             </button>

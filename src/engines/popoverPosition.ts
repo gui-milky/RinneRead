@@ -24,6 +24,7 @@ export interface DictionaryLayoutResult {
   toolbar: {
     top: number
     left: number
+    right?: number
     placement: 'top' | 'bottom'
   }
 }
@@ -216,11 +217,26 @@ export function computeDictionaryLayout(params: {
 
   const toolbarPlacement: 'top' | 'bottom' = 'top'
   const toolbarTop = popoverTop - toolbarSize.height - TOOLBAR_GAP
-  const toolbarLeft = clamp(
-    popoverLeft,
-    EDGE_PAD,
-    Math.max(EDGE_PAD, canvasW - EDGE_PAD - clampedToolbarW)
-  )
+  const isLeftOfAnchor = popoverPlacement === 'left'
+  const popoverRight = popoverLeft + popoverWidth
+  const toolbarLeft = isLeftOfAnchor
+    ? clamp(
+        popoverRight - clampedToolbarW,
+        EDGE_PAD,
+        Math.max(EDGE_PAD, canvasW - EDGE_PAD - clampedToolbarW)
+      )
+    : clamp(
+        popoverLeft,
+        EDGE_PAD,
+        Math.max(EDGE_PAD, canvasW - EDGE_PAD - clampedToolbarW)
+      )
+  const toolbarRight = isLeftOfAnchor
+    ? clamp(
+        canvasW - popoverRight,
+        EDGE_PAD,
+        Math.max(EDGE_PAD, canvasW - EDGE_PAD - clampedToolbarW)
+      )
+    : undefined
 
   return {
     popover: {
@@ -233,6 +249,7 @@ export function computeDictionaryLayout(params: {
     toolbar: {
       top: Math.round(toolbarTop),
       left: Math.round(toolbarLeft),
+      ...(toolbarRight !== undefined ? { right: Math.round(toolbarRight) } : {}),
       placement: toolbarPlacement,
     },
   }

@@ -763,17 +763,13 @@ impl UserDb {
             .map(|t| serde_json::to_string(t).unwrap_or_else(|_| "[]".to_string()));
         conn.execute(
             "UPDATE notes SET
-                highlight_text = COALESCE(?2, highlight_text),
-                quoted_line = COALESCE(?3, quoted_line),
-                note_body = COALESCE(?4, note_body),
-                color = COALESCE(?5, color),
-                tags_json = COALESCE(?6, tags_json),
-                updated_at = ?7
+                note_body = COALESCE(?2, note_body),
+                color = COALESCE(?3, color),
+                tags_json = COALESCE(?4, tags_json),
+                updated_at = ?5
              WHERE id = ?1 AND deleted_at IS NULL",
             params![
                 input.id,
-                input.highlight_text,
-                input.quoted_line,
                 input.note_body,
                 input.color,
                 tags_json,
@@ -2480,6 +2476,24 @@ mod tests {
             .unwrap();
         assert_eq!(note.highlight_text, "木漏れ日");
         assert_eq!(db.list_notes(Some("abc123")).unwrap().len(), 1);
+
+        let updated_note = db
+            .update_note(&UpdateNoteInput {
+                id: note.id.clone(),
+                note_body: Some("Filtered sunlight through leaves".into()),
+                color: Some("sky".into()),
+                tags: Some(vec!["nature".into(), "poetic".into()]),
+            })
+            .unwrap();
+        assert_eq!(updated_note.highlight_text, "木漏れ日");
+        assert_eq!(
+            updated_note.quoted_line,
+            "窓から優しい木漏れ日が差し込んでいた。"
+        );
+        assert_eq!(updated_note.cfi_range, "epubcfi(/6/4!/4/2/1:0,/4/2/1:5)");
+        assert_eq!(updated_note.note_body, "Filtered sunlight through leaves");
+        assert_eq!(updated_note.color, "sky");
+        assert_eq!(updated_note.tags, vec!["nature", "poetic"]);
 
         let v1 = db
             .upsert_vocab(&UpsertVocabInput {

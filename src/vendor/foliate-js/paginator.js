@@ -821,6 +821,24 @@ export class Paginator extends HTMLElement {
     get scrolled() {
         return this.getAttribute('flow') === 'scrolled'
     }
+    get isVertical() {
+        return this.#vertical
+    }
+    scrollByDelta(delta) {
+        if (!this.scrolled || !Number.isFinite(delta) || delta === 0) return false
+        const element = this.#container
+        const prop = this.scrollProp
+        const prev = element[prop]
+        if (this.#vertical) {
+            // In scrolled vertical-rl (dir="rtl" negative scroll type), advancing forward
+            // moves scrollLeft from 0 toward -(scrollWidth - clientWidth).
+            const isRtl = getComputedStyle(element).direction === 'rtl'
+            element[prop] = isRtl ? prev - delta : prev + delta
+        } else {
+            element[prop] = prev + delta
+        }
+        return element[prop] !== prev
+    }
     get scrollProp() {
         const { scrolled } = this
         return this.#vertical ? (scrolled ? 'scrollLeft' : 'scrollTop')

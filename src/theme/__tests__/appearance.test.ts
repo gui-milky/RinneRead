@@ -7,6 +7,7 @@ import {
   LAYOUT_TOKENS,
   NOTE_COLORS,
   NOTE_COLOR_ORDER,
+  OVERLAYER_HIGHLIGHT_OPACITY,
   READING_FONTS,
   THEMES,
   THEME_LIST,
@@ -57,6 +58,14 @@ describe('Unified Appearance Source of Truth', () => {
     expect(css).toContain(`--pad-panel: ${LAYOUT_TOKENS.padPanel};`)
     expect(css).toContain(`--space-section: ${LAYOUT_TOKENS.spaceSection};`)
     expect(css).toContain(`--radius-control: ${LAYOUT_TOKENS.radiusControl};`)
+    expect(css).toContain(`--overlayer-highlight-opacity: ${OVERLAYER_HIGHLIGHT_OPACITY};`)
+    expect(css).toContain(`--overlayer-highlight-blend-mode: normal;`)
+    expect(css).toContain(`--note-highlight-honey: ${THEMES.sepia.reader.noteHighlights.honey};`)
+    expect(css).toContain(`--note-highlight-honey: ${THEMES.dark.reader.noteHighlights.honey};`)
+    expect(css).toContain(`--vocab-underline-new: ${THEMES.sepia.reader.vocabHighlights.new.underlineColor};`)
+    expect(css).toContain(`--vocab-underline-learning: ${THEMES.sepia.reader.vocabHighlights.learning.underlineColor};`)
+    expect(css).toContain(`--vocab-underline-annotated: ${THEMES.sepia.reader.vocabHighlights.annotated.underlineColor};`)
+    expect(css).toContain(`--vocab-underline-new: ${THEMES.dark.reader.vocabHighlights.new.underlineColor};`)
     expect(DEFAULT_APP_PREFERENCES.accentColor).toBe('sakura')
     for (const accent of ACCENT_COLOR_ORDER) {
       if (accent !== DEFAULT_APP_PREFERENCES.accentColor) {
@@ -151,12 +160,29 @@ describe('WCAG 2.1 contrast guarantees', () => {
       const selBg = compositeOver(parseColor(theme.reader.selectionBg), readerBg)
       expect(contrastRatio(readerText, selBg)).toBeGreaterThanOrEqual(4.5)
 
-      const hoverBg = compositeOver(parseColor(theme.reader.vocabHoverBg), readerBg)
-      expect(contrastRatio(readerText, hoverBg)).toBeGreaterThanOrEqual(4.5)
+      for (const color of NOTE_COLOR_ORDER) {
+        const rawFill = parseColor(theme.reader.noteHighlights[color])
+        const fill: Rgba = [
+          rawFill[0],
+          rawFill[1],
+          rawFill[2],
+          rawFill[3] * OVERLAYER_HIGHLIGHT_OPACITY,
+        ]
+        const hlBg = compositeOver(fill, readerBg)
+        const hlInk = compositeOver(fill, readerText)
+        expect(contrastRatio(hlInk, hlBg)).toBeGreaterThanOrEqual(4.5)
+        const distFromBg = Math.hypot(
+          hlBg[0] - readerBg[0],
+          hlBg[1] - readerBg[1],
+          hlBg[2] - readerBg[2]
+        )
+        const minDist = theme.colorScheme === 'dark' ? 55 : 30
+        expect(distFromBg).toBeGreaterThanOrEqual(minDist)
+      }
 
       for (const hl of Object.values(theme.reader.vocabHighlights)) {
-        const hlBg = compositeOver(parseColor(hl.bg), readerBg)
-        expect(contrastRatio(readerText, hlBg)).toBeGreaterThanOrEqual(7.0)
+        const underlineColor = parseColor(hl.underlineColor)
+        expect(contrastRatio(underlineColor, readerBg)).toBeGreaterThanOrEqual(3.0)
       }
     }
   })

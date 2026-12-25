@@ -482,7 +482,7 @@ describe('computeDictionaryLayout', () => {
     expect(layout.popover.top).toBeGreaterThanOrEqual(12)
   })
 
-  it('places dictionary to the left of vertical text in the middle, flips right near the left edge, and aligns toolbar over dictionary', () => {
+  it('places dictionary to the left of vertical text in the middle, flips right near the left edge, and mirrors toolbar inner-edge alignment', () => {
     const middleVerticalAnchor: Rect = { top: 180, left: 600, bottom: 270, right: 626 }
     const middleLayout = computeDictionaryLayout({
       anchorRect: middleVerticalAnchor,
@@ -496,7 +496,12 @@ describe('computeDictionaryLayout', () => {
       middleVerticalAnchor.left
     )
     expect(middleLayout.toolbar.placement).toBe('top')
-    expect(middleLayout.toolbar.left).toBe(middleLayout.popover.left)
+    expect(middleLayout.toolbar.right).toBe(
+      canvasSize.width - (middleLayout.popover.left + middleLayout.popover.width)
+    )
+    expect(middleLayout.toolbar.left + 340).toBe(
+      middleLayout.popover.left + middleLayout.popover.width
+    )
     expect(middleLayout.toolbar.top + 40).toBeLessThanOrEqual(middleLayout.popover.top)
 
     const leftEdgeAnchor: Rect = { top: 180, left: 60, bottom: 270, right: 86 }
@@ -510,8 +515,21 @@ describe('computeDictionaryLayout', () => {
     expect(edgeLayout.popover.bottom).toBeUndefined()
     expect(edgeLayout.popover.left).toBeGreaterThanOrEqual(leftEdgeAnchor.right)
     expect(edgeLayout.toolbar.placement).toBe('top')
+    expect(edgeLayout.toolbar.right).toBeUndefined()
     expect(edgeLayout.toolbar.left).toBe(edgeLayout.popover.left)
     expect(edgeLayout.toolbar.top + 40).toBeLessThanOrEqual(edgeLayout.popover.top)
+
+    // Narrow canvas: right-anchored toolbar clamps so its left edge never clips past EDGE_PAD (12px)
+    const narrowLayout = computeDictionaryLayout({
+      anchorRect: { top: 180, left: 260, bottom: 270, right: 286 },
+      canvasSize: { width: 360, height: 640 },
+      toolbarSize: { width: 290, height: 38 },
+      isVertical: true,
+      showToolbar: true,
+    })
+    expect(narrowLayout.popover.placement).toBe('left')
+    expect(narrowLayout.toolbar.left).toBe(12)
+    expect(narrowLayout.toolbar.right).toBe(360 - 12 - 290)
   })
 })
 

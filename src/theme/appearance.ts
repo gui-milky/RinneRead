@@ -2,6 +2,7 @@
 import type { AccentColor, AppPreferences, NoteColor, ReaderTheme, VocabStatus } from '@/types/models'
 
 export const APPEARANCE_STYLE_ID = 'rinneread-appearance-tokens'
+export const OVERLAYER_HIGHLIGHT_OPACITY = 0.8
 
 export const UI_FONTS = {
   sans: "'Inter', 'Yu Gothic UI', 'Meiryo', system-ui, sans-serif",
@@ -137,7 +138,7 @@ export interface ThemeUiTokens {
 export type VocabHighlightKind = 'learning' | 'annotated' | 'new'
 
 export interface VocabHighlightStyle {
-  bg: string
+  underlineColor: string
 }
 
 export interface ThemeReaderTokens {
@@ -146,7 +147,7 @@ export interface ThemeReaderTokens {
   muted: string
   rubyColor: string
   selectionBg: string
-  vocabHoverBg: string
+  noteHighlights: Record<NoteColor, string>
   vocabHighlights: Record<VocabHighlightKind, VocabHighlightStyle>
 }
 
@@ -160,6 +161,22 @@ export interface ThemeDefinition {
   reader: ThemeReaderTokens
 }
 
+const LIGHT_NOTE_HIGHLIGHTS: Record<NoteColor, string> = {
+  sakura: 'rgba(232, 134, 156, 0.34)',
+  matcha: 'rgba(122, 192, 120, 0.32)',
+  wisteria: 'rgba(176, 132, 224, 0.34)',
+  honey: 'rgba(236, 182, 58, 0.34)',
+  sky: 'rgba(104, 182, 232, 0.32)',
+}
+
+const DARK_NOTE_HIGHLIGHTS: Record<NoteColor, string> = {
+  sakura: 'rgba(228, 118, 144, 0.36)',
+  matcha: 'rgba(112, 190, 116, 0.34)',
+  wisteria: 'rgba(182, 134, 232, 0.36)',
+  honey: 'rgba(228, 178, 68, 0.34)',
+  sky: 'rgba(96, 178, 234, 0.34)',
+}
+
 const PASTEL_META: Record<
   NoteColor,
   { label: string; base: string; border: string; highlightFill: string }
@@ -168,31 +185,31 @@ const PASTEL_META: Record<
     label: 'Sakura',
     base: '#EAB8C0',
     border: '#D9949F',
-    highlightFill: 'rgba(234, 184, 192, 0.45)',
+    highlightFill: LIGHT_NOTE_HIGHLIGHTS.sakura,
   },
   matcha: {
     label: 'Matcha',
     base: '#BBD6B8',
     border: '#8EB889',
-    highlightFill: 'rgba(187, 214, 184, 0.48)',
+    highlightFill: LIGHT_NOTE_HIGHLIGHTS.matcha,
   },
   wisteria: {
     label: 'Fuji',
     base: '#CEC2E4',
     border: '#A794CC',
-    highlightFill: 'rgba(206, 194, 228, 0.48)',
+    highlightFill: LIGHT_NOTE_HIGHLIGHTS.wisteria,
   },
   honey: {
     label: 'Honey',
     base: '#EED69C',
     border: '#D6B15E',
-    highlightFill: 'rgba(238, 214, 156, 0.50)',
+    highlightFill: LIGHT_NOTE_HIGHLIGHTS.honey,
   },
   sky: {
     label: 'Sora',
     base: '#B9D6EA',
     border: '#88B4D4',
-    highlightFill: 'rgba(185, 214, 234, 0.48)',
+    highlightFill: LIGHT_NOTE_HIGHLIGHTS.sky,
   },
 }
 
@@ -213,15 +230,15 @@ const DARK_PASTELS: PastelScale = {
 }
 
 const LIGHT_VOCAB_HIGHLIGHTS: Record<VocabHighlightKind, VocabHighlightStyle> = {
-  learning: { bg: 'rgba(238, 214, 156, 0.36)' },
-  annotated: { bg: 'rgba(206, 194, 228, 0.34)' },
-  new: { bg: 'rgba(234, 184, 192, 0.34)' },
+  learning: { underlineColor: '#AE7F24' },
+  annotated: { underlineColor: '#927BBB' },
+  new: { underlineColor: '#C56D7C' },
 }
 
 const DARK_VOCAB_HIGHLIGHTS: Record<VocabHighlightKind, VocabHighlightStyle> = {
-  learning: { bg: 'rgba(238, 214, 156, 0.18)' },
-  annotated: { bg: 'rgba(206, 194, 228, 0.20)' },
-  new: { bg: 'rgba(234, 184, 192, 0.20)' },
+  learning: { underlineColor: '#917A4C' },
+  annotated: { underlineColor: '#807198' },
+  new: { underlineColor: '#9A6C75' },
 }
 
 function createTheme(params: {
@@ -232,7 +249,7 @@ function createTheme(params: {
   ui: ThemeUiTokens
   pastels: PastelScale
   readerSelectionBg: string
-  vocabHoverBg: string
+  noteHighlights: Record<NoteColor, string>
   vocabHighlights: Record<VocabHighlightKind, VocabHighlightStyle>
 }): ThemeDefinition {
   return {
@@ -249,7 +266,7 @@ function createTheme(params: {
       muted: params.ui.inkSecondary,
       rubyColor: params.ui.inkSecondary,
       selectionBg: params.readerSelectionBg,
-      vocabHoverBg: params.vocabHoverBg,
+      noteHighlights: params.noteHighlights,
       vocabHighlights: params.vocabHighlights,
     },
   }
@@ -280,7 +297,7 @@ export const THEMES: Record<ReaderTheme, ThemeDefinition> = {
       dialogBackdrop: 'rgba(34, 27, 21, 0.42)',
     },
     readerSelectionBg: 'rgba(234, 184, 192, 0.55)',
-    vocabHoverBg: 'rgba(181, 101, 114, 0.22)',
+    noteHighlights: LIGHT_NOTE_HIGHLIGHTS,
     vocabHighlights: LIGHT_VOCAB_HIGHLIGHTS,
   }),
   paper: createTheme({
@@ -307,7 +324,7 @@ export const THEMES: Record<ReaderTheme, ThemeDefinition> = {
       dialogBackdrop: 'rgba(34, 27, 21, 0.42)',
     },
     readerSelectionBg: 'rgba(185, 214, 234, 0.52)',
-    vocabHoverBg: 'rgba(181, 101, 114, 0.22)',
+    noteHighlights: LIGHT_NOTE_HIGHLIGHTS,
     vocabHighlights: LIGHT_VOCAB_HIGHLIGHTS,
   }),
   dark: createTheme({
@@ -334,7 +351,7 @@ export const THEMES: Record<ReaderTheme, ThemeDefinition> = {
       dialogBackdrop: 'rgba(10, 8, 6, 0.58)',
     },
     readerSelectionBg: 'rgba(206, 194, 228, 0.35)',
-    vocabHoverBg: 'rgba(234, 184, 192, 0.28)',
+    noteHighlights: DARK_NOTE_HIGHLIGHTS,
     vocabHighlights: DARK_VOCAB_HIGHLIGHTS,
   }),
 }
@@ -537,6 +554,23 @@ function serializeThemeVars(theme: ThemeDefinition, includeSharedRoot: boolean):
       `  --pastel-${key}-soft: ${p.soft};`
     )
   }
+
+  if (includeSharedRoot) {
+    lines.push(
+      `  --overlayer-highlight-opacity: ${OVERLAYER_HIGHLIGHT_OPACITY};`,
+      `  --overlayer-highlight-blend-mode: normal;`
+    )
+  }
+
+  for (const key of NOTE_COLOR_ORDER) {
+    lines.push(`  --note-highlight-${key}: ${theme.reader.noteHighlights[key]};`)
+  }
+
+  lines.push(
+    `  --vocab-underline-new: ${theme.reader.vocabHighlights.new.underlineColor};`,
+    `  --vocab-underline-learning: ${theme.reader.vocabHighlights.learning.underlineColor};`,
+    `  --vocab-underline-annotated: ${theme.reader.vocabHighlights.annotated.underlineColor};`
+  )
 
   if (includeSharedRoot) {
     lines.push(serializeAccentVars(DEFAULT_APP_PREFERENCES.accentColor))

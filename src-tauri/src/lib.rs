@@ -108,7 +108,7 @@ fn delete_book(book_hash: String, state: State<'_, AppState>) -> Result<(), Stri
 }
 
 // ============================================================================
-// Notes Commands (Title = Selected Text, Grey Line = Surrounding Sentence)
+// Notes Commands
 // ============================================================================
 
 #[tauri::command]

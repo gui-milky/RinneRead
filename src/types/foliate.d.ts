@@ -7,10 +7,12 @@ declare module '@foliate/view.js' {
     sections: Array<{ id: string; linear?: string; cfi?: string }>
   }
 
+  export type FoliateRangeLike = Range | { getClientRects(): DOMRectList | DOMRect[] }
+
   export interface FoliateOverlayer {
     add(
       key: string,
-      range: Range | ((root: Document | ShadowRoot) => Range),
+      range: FoliateRangeLike | ((root: Document | ShadowRoot) => FoliateRangeLike),
       draw: (rects: DOMRectList | DOMRect[], options?: Record<string, unknown>) => SVGElement,
       options?: Record<string, unknown>
     ): void
@@ -19,6 +21,9 @@ declare module '@foliate/view.js' {
   }
 
   export interface FoliateRenderer extends HTMLElement {
+    scrolled?: boolean
+    isVertical?: boolean
+    scrollByDelta?(delta: number): boolean
     setStyles?(css: string): void
     setAttribute(name: string, value: string): void
     getContents(): Array<{ index: number; doc: Document; overlayer?: FoliateOverlayer }>
@@ -54,6 +59,7 @@ declare module '@foliate/view.js' {
     goLeft(): Promise<void>
     goRight(): Promise<void>
     getCFI(index: number, range?: Range): string
+    resolveCFI(cfi: string): ResolvedNavigation | undefined
     addAnnotation(
       annotation: { value: string; color?: string; noteId?: string },
       remove?: boolean

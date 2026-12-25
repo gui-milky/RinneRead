@@ -207,13 +207,16 @@ export function LibraryView() {
           <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 gap-x-6 gap-y-8">
             {filteredBooks.map((book) => {
               const pct = Math.round(book.progress * 100)
+              const menuOpen = openMenuHash === book.bookHash
               return (
                 <article key={book.bookHash} className="group flex flex-col relative">
                   {/* Clean Soft-Shadowed Cover (no corner badges) */}
                   <button
                     type="button"
                     onClick={() => openBook(book.bookHash)}
-                    className="relative aspect-[2/3] w-full rounded-lg overflow-hidden text-left cursor-pointer shadow-sm transition-all group-hover:-translate-y-1 group-hover:shadow-md border"
+                    className={`relative aspect-[2/3] w-full rounded-lg overflow-hidden text-left cursor-pointer shadow-sm transition-[translate,box-shadow] duration-150 ease-out border ${
+                      menuOpen ? '' : 'motion-safe:group-hover:-translate-y-0.5 group-hover:shadow-md'
+                    }`}
                     style={{
                       backgroundColor: 'var(--bg-surface)',
                       borderColor: 'var(--border-subtle)',
@@ -294,7 +297,8 @@ export function LibraryView() {
               return (
                 <div
                   key={book.bookHash}
-                  className={`relative rounded-ui-control p-3 border flex items-center justify-between gap-4 hover:shadow-xs transition-shadow ${menuOpen ? 'z-20' : ''}`}
+                  data-menu-open={menuOpen ? 'true' : undefined}
+                  className={`relative rounded-ui-control p-3 border flex items-center justify-between gap-4 interactive-card ${menuOpen ? 'z-20' : ''}`}
                   style={{
                     backgroundColor: 'var(--bg-surface)',
                     borderColor: 'var(--border-subtle)',

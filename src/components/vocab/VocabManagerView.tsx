@@ -9,7 +9,15 @@ import { sanitizeEpubLabel } from '@/engines/epubLabel'
 import { VOCAB_STATUS_ORDER, VOCAB_STATUS_STYLES } from '@/theme/appearance'
 import type { GlobalVocab, VocabStatus } from '@/types/models'
 
-function renderHighlightedSentence(vocab: GlobalVocab, sentence: string) {
+function getVocabUnderlineColor(vocab: GlobalVocab): string {
+  if (vocab.customNote.trim().length > 0) return 'var(--vocab-underline-annotated)'
+  if (vocab.status === 'new') return 'var(--vocab-underline-new)'
+  if (vocab.status === 'learning') return 'var(--vocab-underline-learning)'
+  if (vocab.status === 'known') return 'var(--pastel-matcha-border)'
+  return 'var(--border-strong)'
+}
+
+function renderUnderlinedSentence(vocab: GlobalVocab, sentence: string) {
   const sortedForms = [...(vocab.surfaceForms ?? [])].sort((a, b) => b.length - a.length)
   const match = findContextMatchRange(sentence, [
     vocab.contextSurface,
@@ -20,15 +28,19 @@ function renderHighlightedSentence(vocab: GlobalVocab, sentence: string) {
   return (
     <>
       {sentence.slice(0, match.start)}
-      <mark
-        className="px-0.5 rounded font-medium"
+      <span
+        className="font-medium"
         style={{
-          backgroundColor: 'var(--pastel-honey-soft)',
+          textDecorationLine: 'underline',
+          textDecorationStyle: 'solid',
+          textDecorationColor: getVocabUnderlineColor(vocab),
+          textDecorationThickness: '1.5px',
+          textUnderlineOffset: '4px',
           color: 'var(--ink-primary)',
         }}
       >
         {sentence.slice(match.start, match.end)}
-      </mark>
+      </span>
       {sentence.slice(match.end)}
     </>
   )
@@ -305,14 +317,14 @@ export function VocabManagerView() {
               return (
                 <article
                   key={v.id}
-                  className="rounded-ui-card p-panel border flex flex-col gap-3 transition-shadow hover:shadow-sm"
+                  className="rounded-ui-card p-panel border flex flex-col gap-3 interactive-card"
                   style={{ backgroundColor: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}
                 >
                   <div className="flex items-start justify-between gap-2">
                     <button
                       type="button"
                       onClick={() => openVocabDetail(v)}
-                      className="min-w-0 flex-1 text-left cursor-pointer hover:opacity-85 transition-opacity"
+                      className="min-w-0 flex-1 text-left cursor-pointer"
                     >
                       <div className="flex items-baseline gap-2 flex-wrap">
                         <span className="text-lg font-bold">{v.lemma}</span>
@@ -389,7 +401,7 @@ export function VocabManagerView() {
                             color: 'var(--ink-primary)',
                           }}
                         >
-                          {renderHighlightedSentence(v, v.contextSentence)}
+                          {renderUnderlinedSentence(v, v.contextSentence)}
                         </div>
                       )}
 
@@ -566,7 +578,7 @@ export function VocabManagerView() {
                   }}
                 >
                   <p className="text-sm leading-loose" style={{ color: 'var(--ink-primary)' }}>
-                    {renderHighlightedSentence(activeVocab, editSentence)}
+                    {renderUnderlinedSentence(activeVocab, editSentence)}
                   </p>
                 </div>
               ) : (

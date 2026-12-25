@@ -25,6 +25,7 @@ import { useNavigation } from '@/state/NavigationContext'
 import { usePreferences } from '@/state/PreferencesContext'
 import { useLibrary } from '@/state/LibraryContext'
 import { useNotes } from '@/state/NotesContext'
+import { useToast } from '@/state/ToastContext'
 import { useVocab } from '@/state/VocabContext'
 import { useDictionaryLookup } from '@/hooks/useDictionaryLookup'
 import { useReadingOverrides } from '@/hooks/useReadingOverrides'
@@ -51,7 +52,6 @@ import {
   lookupVocabForForm,
   offsetsToRange,
   resolveMarkedVocabSpans,
-  setHoveredVocabHighlight,
   type MarkedVocabSpan,
   type SimpleRect,
   type TextSegment,
@@ -81,7 +81,12 @@ import {
   resolveInspectableImage,
   type InspectedImage,
 } from '@/engines/imageViewer'
-import { createWheelPaginator } from '@/engines/wheelPaginator'
+import {
+  findNoteByCfi,
+  findNoteHitAtPoint,
+  selectNoteRangeInDocument,
+} from '@/engines/noteAnchors'
+import { createWheelPaginator, normalizeWheelDelta } from '@/engines/wheelPaginator'
 import { DictionaryPopover } from '@/components/dictionary/DictionaryPopover'
 import { TypographyControls } from '@/components/ui/TypographyControls'
 import { BookmarkPopover } from './BookmarkPopover'
@@ -89,7 +94,7 @@ import { BookmarksPanel } from './BookmarksPanel'
 import { ImageLightbox } from './ImageLightbox'
 import { SelectionToolbar } from './SelectionToolbar'
 import { ThemePopover } from './ThemePopover'
-import { DEFAULT_APP_PREFERENCES, NOTE_COLORS } from '@/theme/appearance'
+import { DEFAULT_APP_PREFERENCES, NOTE_COLORS, THEMES } from '@/theme/appearance'
 import type {
   ActiveSelection,
   FuriganaMode,
@@ -174,7 +179,8 @@ export function ReaderStudio() {
   } = useNavigation()
   const { hoverLookupEnabled } = usePreferences()
   const { books } = useLibrary()
-  const { notes, createNote } = useNotes()
+  const { notes, createNote, updateNote, deleteNote } = useNotes()
+  const showToast = useToast()
   const { vocabList } = useVocab()
 
   const [activeRightDrawer, setActiveRightDrawer] = useState<'none' | 'menu' | 'search'>('none')
@@ -235,12 +241,22 @@ export function ReaderStudio() {
     [notes, activeBookHash]
   )
 
+  const matchedNote = useMemo(() => {
+    if (!activeSelection) return null
+    if (activeSelection.noteId) {
+      const byId = bookNotes.find((n) => n.id === activeSelection.noteId)
+      if (byId) return byId
+    }
+    return findNoteByCfi(bookNotes, activeSelection.cfi)
+  }, [activeSelection, bookNotes])
+
   const vocabIndex = useMemo(() => buildVocabIndex(vocabList), [vocabList])
   const [lookupFromSelection, setLookupFromSelection] = useState(false)
 
   const viewRef = useRef<FoliateViewElement | null>(null)
   const canvasRef = useRef<HTMLDivElement | null>(null)
   const loadedChaptersRef = useRef<Map<number, LoadedChapterMeta>>(new Map())
+  const renderedNoteCfisRef = useRef<Set<string>>(new Set())
   const lastHoverTokenRef = useRef<string>('')
   const wheelPaginatorRef = useRef(createWheelPaginator())
 
@@ -254,7 +270,6 @@ export function ReaderStudio() {
   const activeVocabAnchorRectRef = useRef<SimpleRect | null>(null)
   const pendingVocabHoverKeyRef = useRef<string>('')
   const dismissedVocabHoverKeyRef = useRef<string>('')
-  const hoveredDocRef = useRef<Document | null>(null)
   const cursorDocRef = useRef<Document | null>(null)
 
   const [toc, setToc] = useState<TocItem[]>([])
@@ -315,11 +330,23 @@ export function ReaderStudio() {
     pendingVocabHoverKeyRef.current = ''
   }, [])
 
-  const clearVocabHoverHighlight = useCallback(() => {
-    if (hoveredDocRef.current) {
-      setHoveredVocabHighlight(hoveredDocRef.current, null)
-      hoveredDocRef.current = null
-    }
+  const syncChapterVocabHighlights = useCallback((ch: LoadedChapterMeta) => {
+    const book = activeBookRef.current
+    if (!book) return
+    const app = appearanceRef.current
+    const theme = app?.theme ?? DEFAULT_APP_PREFERENCES.theme
+    const furiganaMode = app?.furiganaMode ?? book.furiganaMode
+    const overlayer =
+      viewRef.current?.renderer?.getContents().find((c) => c.index === ch.index)?.overlayer ?? null
+    applyGlobalVocabHighlights(
+      ch.doc,
+      ch.segments,
+      ch.markedSpans,
+      vocabIndexRef.current,
+      furiganaMode,
+      overlayer,
+      THEMES[theme].reader.vocabHighlights
+    )
   }, [])
 
   const setMarkedVocabCursor = useCallback((doc: Document | null, active: boolean) => {
@@ -351,7 +378,6 @@ export function ReaderStudio() {
   const closeVocabHoverNow = useCallback(
     (rememberDismissed = false) => {
       clearVocabHoverTimers()
-      clearVocabHoverHighlight()
       setMarkedVocabCursor(null, false)
       if (rememberDismissed && activeVocabHoverKeyRef.current) {
         dismissedVocabHoverKeyRef.current = activeVocabHoverKeyRef.current
@@ -363,7 +389,7 @@ export function ReaderStudio() {
       popoverModeRef.current = 'closed'
       closeDictPopover()
     },
-    [clearVocabHoverTimers, clearVocabHoverHighlight, setMarkedVocabCursor, closeDictPopover]
+    [clearVocabHoverTimers, setMarkedVocabCursor, closeDictPopover]
   )
 
   const scheduleVocabHoverClose = useCallback(() => {
@@ -387,7 +413,6 @@ export function ReaderStudio() {
         closeVocabHoverNow(rememberDismissed)
       } else {
         clearVocabHoverTimers()
-        clearVocabHoverHighlight()
         setMarkedVocabCursor(null, false)
         activeVocabHoverKeyRef.current = ''
         activeVocabHoverLemmaRef.current = ''
@@ -401,7 +426,6 @@ export function ReaderStudio() {
     [
       closeVocabHoverNow,
       clearVocabHoverTimers,
-      clearVocabHoverHighlight,
       setMarkedVocabCursor,
       closeDictPopover,
     ]
@@ -482,7 +506,6 @@ export function ReaderStudio() {
 
   const onReaderWheel = useEffectEvent((e: WheelEvent, fromIframe: boolean) => {
     if (inspectedImageRef.current) return
-    if (flowRef.current !== 'paginated') return
     if (e.ctrlKey || e.metaKey) return
 
     if (!fromIframe) {
@@ -494,6 +517,20 @@ export function ReaderStudio() {
         return
       }
     }
+
+    if (flowRef.current === 'scrolled') {
+      const renderer = viewRef.current?.renderer
+      if (!renderer?.scrolled || !renderer.isVertical) return
+      const dx = normalizeWheelDelta(e.deltaX, e.deltaMode)
+      const dy = normalizeWheelDelta(e.deltaY, e.deltaMode)
+      if (Math.abs(dy) >= Math.abs(dx) && Math.abs(dy) >= 0.5) {
+        e.preventDefault()
+        renderer.scrollByDelta?.(dy)
+      }
+      return
+    }
+
+    if (flowRef.current !== 'paginated') return
 
     e.preventDefault()
     const turn = wheelPaginatorRef.current.consume({
@@ -576,9 +613,11 @@ export function ReaderStudio() {
     const forceLtr = Boolean(appearanceRef.current?.forceLtr)
     for (const ch of loadedChaptersRef.current.values()) {
       normalizeHangingIndents(ch.doc, forceLtr)
+      syncChapterVocabHighlights(ch)
     }
   }, [
     applyStylesToRenderer,
+    syncChapterVocabHighlights,
     appearance?.theme,
     appearance?.fontFamily,
     appearance?.fontSizePx,
@@ -610,32 +649,25 @@ export function ReaderStudio() {
       ch.plainText = freshIndex.plainText
       ch.segments = freshIndex.segments
       ch.markedSpans = resolveMarkedVocabSpans(ch.plainText, ch.tokens, vocabIndexRef.current)
-      applyGlobalVocabHighlights(
-        ch.doc,
-        ch.segments,
-        ch.markedSpans,
-        vocabIndexRef.current,
-        book.furiganaMode
-      )
+      syncChapterVocabHighlights(ch)
     }
-  }, [appearance?.autoFurigana])
+  }, [appearance?.autoFurigana, syncChapterVocabHighlights])
 
-  // Repaint Global Vocab highlights & known-furigana classes in place without touching layout or DOM nodes
+  // Repaint Global Vocab underlines & known-furigana classes in place without touching layout or DOM nodes
   useEffect(() => {
     const book = activeBookRef.current
     if (!book) return
     for (const ch of loadedChaptersRef.current.values()) {
       ch.markedSpans = resolveMarkedVocabSpans(ch.plainText, ch.tokens, vocabIndex)
-      applyGlobalVocabHighlights(ch.doc, ch.segments, ch.markedSpans, vocabIndex, book.furiganaMode)
+      syncChapterVocabHighlights(ch)
     }
-    if (hoveredDocRef.current && activeVocabHoverLemmaRef.current) {
+    if (activeVocabHoverLemmaRef.current) {
       const updated = lookupVocabForForm(vocabIndex, activeVocabHoverLemmaRef.current, undefined, true)
       if (!updated) {
-        clearVocabHoverHighlight()
         setMarkedVocabCursor(null, false)
       }
     }
-  }, [clearVocabHoverHighlight, setMarkedVocabCursor, appearance?.furiganaMode, vocabIndex])
+  }, [syncChapterVocabHighlights, setMarkedVocabCursor, appearance?.furiganaMode, vocabIndex])
 
   // Re-tokenize already-loaded chapters if bundled Vibrato finishes loading after cold start
   useEffect(() => {
@@ -664,13 +696,7 @@ export function ReaderStudio() {
         ch.plainText = fresh.plainText
         ch.segments = fresh.segments
         ch.markedSpans = resolveMarkedVocabSpans(ch.plainText, tokens, vocabIndexRef.current)
-        applyGlobalVocabHighlights(
-          ch.doc,
-          ch.segments,
-          ch.markedSpans,
-          vocabIndexRef.current,
-          book.furiganaMode
-        )
+        syncChapterVocabHighlights(ch)
       }
     })
       .then((fn) => {
@@ -686,7 +712,7 @@ export function ReaderStudio() {
       disposed = true
       if (unlisten) unlisten()
     }
-  }, [])
+  }, [syncChapterVocabHighlights])
 
   // Apply pinned Name Readings immediately and re-tokenize active chapters when overrides change
   useEffect(() => {
@@ -708,13 +734,7 @@ export function ReaderStudio() {
       ch.plainText = fresh.plainText
       ch.segments = fresh.segments
       ch.markedSpans = resolveMarkedVocabSpans(ch.plainText, ch.tokens, vocabIndexRef.current)
-      applyGlobalVocabHighlights(
-        ch.doc,
-        ch.segments,
-        ch.markedSpans,
-        vocabIndexRef.current,
-        book.furiganaMode
-      )
+      syncChapterVocabHighlights(ch)
     }
 
     ;(async () => {
@@ -736,34 +756,38 @@ export function ReaderStudio() {
         ch.plainText = fresh.plainText
         ch.segments = fresh.segments
         ch.markedSpans = resolveMarkedVocabSpans(ch.plainText, tokens, vocabIndexRef.current)
-        applyGlobalVocabHighlights(
-          ch.doc,
-          ch.segments,
-          ch.markedSpans,
-          vocabIndexRef.current,
-          book.furiganaMode
-        )
+        syncChapterVocabHighlights(ch)
       }
     })()
     return () => {
       cancelled = true
     }
-  }, [readingOverrides])
+  }, [readingOverrides, syncChapterVocabHighlights])
 
-  // Draw saved Note highlights whenever bookNotes changes
+  // Sync saved Note highlights with Foliate's Overlayer whenever bookNotes or theme changes
   useEffect(() => {
     const view = viewRef.current
     if (!view || !activeBook?.bookHash) return
-    for (const note of bookNotes) {
+    const theme = appearance?.theme ?? DEFAULT_APP_PREFERENCES.theme
+    const noteHighlights = THEMES[theme].reader.noteHighlights
+    const nextCfis = new Set(bookNotes.map((n) => n.cfiRange))
+    for (const oldCfi of renderedNoteCfisRef.current) {
+      if (!nextCfis.has(oldCfi)) {
+        view.deleteAnnotation({ value: oldCfi }).catch(() => {})
+      }
+    }
+    for (let i = bookNotes.length - 1; i >= 0; i--) {
+      const note = bookNotes[i]
       view
         .addAnnotation({
           value: note.cfiRange,
-          color: NOTE_COLORS[note.color]?.highlightFill ?? NOTE_COLORS.sakura.highlightFill,
+          color: noteHighlights[note.color] ?? noteHighlights.sakura,
           noteId: note.id,
         })
         .catch(() => {})
     }
-  }, [bookNotes, activeBook?.bookHash])
+    renderedNoteCfisRef.current = nextCfis
+  }, [bookNotes, activeBook?.bookHash, appearance?.theme])
 
   // Handle jump-to-CFI from Notes Grid Hub
   useEffect(() => {
@@ -781,6 +805,7 @@ export function ReaderStudio() {
 
     let disposed = false
     loadedChaptersRef.current.clear()
+    renderedNoteCfisRef.current.clear()
     setLoadingBook(true)
     setLoadError(null)
     setActiveSelection(null)
@@ -826,13 +851,7 @@ export function ReaderStudio() {
         markedSpans: initialSpans,
       }
       loadedChaptersRef.current.set(index, chapterMeta)
-      applyGlobalVocabHighlights(
-        doc,
-        chapterMeta.segments,
-        chapterMeta.markedSpans,
-        vocabIndexRef.current,
-        book.furiganaMode
-      )
+      syncChapterVocabHighlights(chapterMeta)
 
       if (textIdx.plainText.trim().length > 0) {
         backend
@@ -857,13 +876,7 @@ export function ReaderStudio() {
               tokens,
               vocabIndexRef.current
             )
-            applyGlobalVocabHighlights(
-              doc,
-              chapterMeta.segments,
-              chapterMeta.markedSpans,
-              vocabIndexRef.current,
-              latestBook.furiganaMode
-            )
+            syncChapterVocabHighlights(chapterMeta)
           })
           .catch(() => {})
       }
@@ -924,8 +937,67 @@ export function ReaderStudio() {
         }
       })
 
+      // Snap selection cleanly around an existing highlighted note when double-clicked
+      const selectExistingNoteAtPoint = (ev: MouseEvent): boolean => {
+        if (
+          ev.button !== 0 ||
+          ev.shiftKey ||
+          ev.ctrlKey ||
+          ev.metaKey ||
+          ev.altKey
+        ) {
+          return false
+        }
+        if (
+          lastMouseDown &&
+          Math.hypot(ev.clientX - lastMouseDown.x, ev.clientY - lastMouseDown.y) >= DRAG_THRESHOLD_PX
+        ) {
+          return false
+        }
+        const hit = findNoteHitAtPoint({
+          doc,
+          chapterIndex: index,
+          notes: bookNotesRef.current,
+          resolveCfi: (cfi) => view.resolveCFI(cfi),
+          clientX: ev.clientX,
+          clientY: ev.clientY,
+        })
+        if (!hit) return false
+
+        selectNoteRangeInDocument(doc, hit.range)
+        const selectedText = cleanRangeText(hit.range) || hit.note.highlightText
+        const sentence = extractSurroundingSentence(hit.range) || hit.note.quotedLine
+
+        const rangeRect = hit.range.getBoundingClientRect()
+        const frameEl = doc.defaultView?.frameElement as HTMLElement | null
+        const frameRect = frameEl?.getBoundingClientRect() ?? { top: 0, left: 0 }
+        const canvasRect = canvasRef.current?.getBoundingClientRect() ?? { top: 0, left: 0 }
+
+        const rect = {
+          top: frameRect.top + rangeRect.top - canvasRect.top,
+          left: frameRect.left + rangeRect.left - canvasRect.left,
+          bottom: frameRect.top + rangeRect.bottom - canvasRect.top,
+          right: frameRect.left + rangeRect.right - canvasRect.left,
+        }
+
+        setActiveTopPopover('none')
+        closeAllDictionary(false)
+        setActiveSelection({
+          text: selectedText,
+          sentence,
+          cfi: hit.note.cfiRange,
+          chapterTitle: hit.note.chapterTitle ?? (currentChapterRef.current || null),
+          rect,
+          noteId: hit.note.id,
+        })
+        return true
+      }
+
       // Wire selection listener -> SelectionToolbar + floating DictionaryPopover for word-length selections
-      doc.addEventListener('mouseup', () => {
+      doc.addEventListener('mouseup', (ev: MouseEvent) => {
+        if (ev.detail === 2 && selectExistingNoteAtPoint(ev)) {
+          return
+        }
         const sel = doc.defaultView?.getSelection()
         if (!sel || sel.isCollapsed || sel.rangeCount === 0) {
           setActiveSelection(null)
@@ -966,7 +1038,6 @@ export function ReaderStudio() {
         // Auto-open floating dictionary for word/short-phrase selections (<= 20 chars)
         if (selectedText.length <= 20) {
           clearVocabHoverTimers()
-          clearVocabHoverHighlight()
           activeVocabHoverKeyRef.current = ''
           activeVocabHoverLemmaRef.current = ''
           popoverModeRef.current = 'pinned'
@@ -984,12 +1055,17 @@ export function ReaderStudio() {
         }
       })
 
+      doc.addEventListener('dblclick', (ev: MouseEvent) => {
+        if (selectExistingNoteAtPoint(ev)) {
+          ev.preventDefault()
+        }
+      })
+
       // Wire Yomitan-style Shift+Hover and plain Marked-Vocabulary Hover dictionary lookup
       doc.addEventListener('mousemove', (ev: MouseEvent) => {
         // Priority 1: Shift + Hover instant lookup across all words
         if (ev.shiftKey && hoverEnabledRef.current) {
           clearVocabHoverTimers()
-          clearVocabHoverHighlight()
           setMarkedVocabCursor(null, false)
           activeVocabHoverKeyRef.current = ''
           activeVocabHoverLemmaRef.current = ''
@@ -1159,11 +1235,6 @@ export function ReaderStudio() {
             right: frameRect.left + hit.rect.right - canvasRect.left,
           }
 
-          if (hoveredDocRef.current && hoveredDocRef.current !== doc) {
-            setHoveredVocabHighlight(hoveredDocRef.current, null)
-          }
-          setHoveredVocabHighlight(doc, { ranges: hit.ranges, rubies: hit.rubies })
-          hoveredDocRef.current = doc
           activeVocabHoverKeyRef.current = hoverKey
           activeVocabHoverLemmaRef.current = hit.vocab.lemma
           activeVocabAnchorRectRef.current = rect
@@ -1247,16 +1318,35 @@ export function ReaderStudio() {
       draw(Overlayer.highlight, { color: annotation.color || NOTE_COLORS.sakura.highlightFill })
     }
 
-    const onCreateOverlay = () => {
-      for (const note of bookNotesRef.current) {
+    const onCreateOverlay = (e: Event) => {
+      const { index } = (e as CustomEvent<{ index?: number }>).detail ?? {}
+      const currentNotes = bookNotesRef.current
+      const theme = appearanceRef.current?.theme ?? DEFAULT_APP_PREFERENCES.theme
+      const noteHighlights = THEMES[theme].reader.noteHighlights
+      const rendered = new Set<string>()
+      for (let i = currentNotes.length - 1; i >= 0; i--) {
+        const note = currentNotes[i]
+        rendered.add(note.cfiRange)
         view
           .addAnnotation({
             value: note.cfiRange,
-            color: NOTE_COLORS[note.color]?.highlightFill ?? NOTE_COLORS.sakura.highlightFill,
+            color: noteHighlights[note.color] ?? noteHighlights.sakura,
             noteId: note.id,
           })
           .catch(() => {})
       }
+      renderedNoteCfisRef.current = rendered
+      queueMicrotask(() => {
+        if (disposed) return
+        if (typeof index === 'number') {
+          const ch = loadedChaptersRef.current.get(index)
+          if (ch) syncChapterVocabHighlights(ch)
+        } else {
+          for (const ch of loadedChaptersRef.current.values()) {
+            syncChapterVocabHighlights(ch)
+          }
+        }
+      })
     }
 
     view.addEventListener('load', onLoad)
@@ -1323,13 +1413,13 @@ export function ReaderStudio() {
 
     return () => {
       disposed = true
+      renderedNoteCfisRef.current.clear()
       bookmarkFlashCleanupRef.current?.()
       bookmarkFlashCleanupRef.current = null
       currentPageRangeRef.current = null
       closeInspectedImage()
       flushProgress()
       clearVocabHoverTimers()
-      clearVocabHoverHighlight()
       setMarkedVocabCursor(null, false)
       activeVocabHoverKeyRef.current = ''
       activeVocabHoverLemmaRef.current = ''
@@ -1924,13 +2014,13 @@ export function ReaderStudio() {
             <SelectionToolbar
               selection={activeSelection}
               bookHash={activeBook.bookHash}
+              existingNote={matchedNote}
               position={floatingLayout?.toolbar}
               popoverPosition={floatingLayout?.popover}
               dictionaryOpen={Boolean(dictPopoverAnchor)}
               onSearch={handleSearchFromSelection}
               onLookup={(txt) => {
                 clearVocabHoverTimers()
-                clearVocabHoverHighlight()
                 activeVocabHoverKeyRef.current = ''
                 activeVocabHoverLemmaRef.current = ''
                 popoverModeRef.current = 'pinned'
@@ -1958,6 +2048,15 @@ export function ReaderStudio() {
                   color: payload.color as NoteColor,
                   tags: payload.tags,
                 })
+                viewRef.current?.deselect()
+              }}
+              onUpdateNote={async (payload) => {
+                const updated = await updateNote(payload)
+                showToast(`Updated note 「${updated.highlightText.slice(0, 18)}」`)
+                viewRef.current?.deselect()
+              }}
+              onDeleteNote={async (id) => {
+                await deleteNote(id)
                 viewRef.current?.deselect()
               }}
               onClose={() => {

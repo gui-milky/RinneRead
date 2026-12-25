@@ -1,3 +1,9 @@
+import type { FoliateOverlayer, FoliateRangeLike } from '@foliate/view.js'
+import {
+  VOCAB_HIGHLIGHT_STYLES,
+  type VocabHighlightKind,
+  type VocabHighlightStyle,
+} from '@/theme/appearance'
 import type { FuriganaMode, GlobalVocab, JpToken, ReadingOverride } from '@/types/models'
 
 export function katakanaToHiragana(input: string): string {
@@ -422,8 +428,6 @@ export interface MarkedVocabSpan {
 export interface MarkedVocabHit {
   span: MarkedVocabSpan
   vocab: GlobalVocab
-  ranges: Range[]
-  rubies: Element[]
   rect: DOMRect
 }
 
@@ -625,51 +629,13 @@ export function resolveMarkedVocabSpans(
   return spans
 }
 
-function computeRubyBaseBounds(
-  segments: TextSegment[]
-): Map<Element, { start: number; end: number }> {
-  const bounds = new Map<Element, { start: number; end: number }>()
-  for (const seg of segments) {
-    const ruby = seg.node.parentElement?.closest('ruby')
-    if (!ruby) continue
-    const prev = bounds.get(ruby)
-    if (prev) {
-      prev.start = Math.min(prev.start, seg.start)
-      prev.end = Math.max(prev.end, seg.end)
-    } else {
-      bounds.set(ruby, { start: seg.start, end: seg.end })
-    }
-  }
-  return bounds
-}
+export const VOCAB_UNDERLINE_OFFSET_PX = 2.5
+export const VOCAB_UNDERLINE_STROKE_PX = 1.5
 
-function partitionHighlightTargets(
-  doc: Document,
-  segments: TextSegment[],
-  span: MarkedVocabSpan,
-  rubyBounds: Map<Element, { start: number; end: number }>
-): { allRanges: Range[]; nonRubyRanges: Range[]; coveredRubies: Element[] } {
-  const segRanges = offsetsToRanges(doc, segments, span.start, span.end)
-  const allRanges: Range[] = []
-  const nonRubyRanges: Range[] = []
-  const coveredRubies: Element[] = []
-  const seenRubies = new Set<Element>()
-
-  for (const { segment, range } of segRanges) {
-    allRanges.push(range)
-    const ruby = segment.node.parentElement?.closest('ruby')
-    const bounds = ruby ? rubyBounds.get(ruby) : undefined
-    if (ruby && bounds && bounds.start >= span.start && bounds.end <= span.end) {
-      if (!seenRubies.has(ruby)) {
-        seenRubies.add(ruby)
-        coveredRubies.push(ruby)
-      }
-    } else {
-      nonRubyRanges.push(range)
-    }
-  }
-
-  return { allRanges, nonRubyRanges, coveredRubies }
+export const VOCAB_OVERLAY_KEYS: Record<VocabHighlightKind, string> = {
+  new: '__rinneread-vocab-new__',
+  learning: '__rinneread-vocab-learning__',
+  annotated: '__rinneread-vocab-annotated__',
 }
 
 export function isPointInRect(
@@ -730,18 +696,9 @@ export function findMarkedVocabHitAtPoint(params: {
     }
     if (!matchedRect) continue
 
-    const rubyBounds = computeRubyBaseBounds(segments)
-    const { nonRubyRanges, coveredRubies } = partitionHighlightTargets(
-      doc,
-      segments,
-      span,
-      rubyBounds
-    )
     return {
       span,
       vocab: span.vocab,
-      ranges: nonRubyRanges,
-      rubies: coveredRubies,
       rect: matchedRect,
     }
   }
@@ -749,34 +706,80 @@ export function findMarkedVocabHitAtPoint(params: {
   return null
 }
 
-export function setHoveredVocabHighlight(
-  doc: Document,
-  target: { ranges: Range[]; rubies: Element[] } | null
-): void {
-  const existingHoverRubies = doc.body?.querySelectorAll('ruby.rinneread-vocab-hover') ?? []
-  for (const ruby of existingHoverRubies) {
-    ruby.classList.remove('rinneread-vocab-hover')
+/**
+ * Draws solid SVG underline rectangles offset cleanly away from base text glyphs:
+ * - Horizontal (`horizontal-tb`): below each rect (`y = bottom + offsetPx`).
+ * - Vertical RTL (`vertical-rl`): to the left of each rect (`x = left - offsetPx - strokeWidth`),
+ *   opposite `<rt>` furigana on the right so underlines work reliably in vertical Japanese text.
+ * - Vertical LTR (`vertical-lr`): to the right of each rect (`x = right + offsetPx`).
+ */
+export function drawVocabUnderlines(
+  rects: DOMRectList | DOMRect[],
+  options: {
+    color: string
+    writingMode?: string
+    strokeWidth?: number
+    offsetPx?: number
+    ownerDoc?: Document
   }
+): SVGElement {
+  const {
+    color,
+    writingMode = 'horizontal-tb',
+    strokeWidth = VOCAB_UNDERLINE_STROKE_PX,
+    offsetPx = VOCAB_UNDERLINE_OFFSET_PX,
+    ownerDoc = document,
+  } = options
+  const svgNs = 'http://www.w3.org/2000/svg'
+  const g = ownerDoc.createElementNS(svgNs, 'g')
+  g.setAttribute('fill', color)
+  const radius = strokeWidth / 2
+  const isVerticalRl = writingMode === 'vertical-rl' || writingMode === 'sideways-rl'
+  const isVerticalLr = writingMode === 'vertical-lr' || writingMode === 'sideways-lr'
 
-  const win = doc.defaultView as (Window & {
-    CSS?: { highlights?: Map<string, unknown> }
-    Highlight?: new (...ranges: AbstractRange[]) => { priority?: number }
-  }) | null
-  win?.CSS?.highlights?.delete('rinneread-vocab-hover')
-
-  if (!target) return
-
-  for (const ruby of target.rubies) {
-    ruby.classList.add('rinneread-vocab-hover')
-  }
-
-  if (target.ranges.length > 0 && win?.CSS?.highlights && win.Highlight) {
-    const hl = new win.Highlight(...target.ranges)
-    if ('priority' in hl) {
-      hl.priority = 1
+  for (const r of Array.from(rects)) {
+    if (!Number.isFinite(r.width) || !Number.isFinite(r.height) || r.width <= 0 || r.height <= 0) {
+      continue
     }
-    win.CSS.highlights.set('rinneread-vocab-hover', hl)
+    const el = ownerDoc.createElementNS(svgNs, 'rect')
+    if (isVerticalRl) {
+      el.setAttribute('x', String(r.left - offsetPx - strokeWidth))
+      el.setAttribute('y', String(r.top))
+      el.setAttribute('width', String(strokeWidth))
+      el.setAttribute('height', String(r.height))
+    } else if (isVerticalLr) {
+      el.setAttribute('x', String(r.right + offsetPx))
+      el.setAttribute('y', String(r.top))
+      el.setAttribute('width', String(strokeWidth))
+      el.setAttribute('height', String(r.height))
+    } else {
+      el.setAttribute('x', String(r.left))
+      el.setAttribute('y', String(r.bottom + offsetPx))
+      el.setAttribute('width', String(r.width))
+      el.setAttribute('height', String(strokeWidth))
+    }
+    el.setAttribute('rx', String(radius))
+    g.append(el)
   }
+
+  return g
+}
+
+function getWritingModeForRanges(doc: Document, ranges: readonly Range[]): string {
+  const win = doc.defaultView
+  if (!win?.getComputedStyle) return 'horizontal-tb'
+  for (const range of ranges) {
+    const el =
+      range.startContainer.nodeType === Node.ELEMENT_NODE
+        ? (range.startContainer as Element)
+        : range.startContainer.parentElement
+    if (el?.isConnected) {
+      const wm = win.getComputedStyle(el).writingMode
+      if (wm) return wm
+    }
+  }
+  const target = doc.body ?? doc.documentElement
+  return target ? win.getComputedStyle(target).writingMode || 'horizontal-tb' : 'horizontal-tb'
 }
 
 export interface SimpleRect {
@@ -833,25 +836,23 @@ export function isPointInPopoverBridge(
 }
 
 /**
- * Paints Global Vocabulary List highlights across the chapter using a hybrid of
- * `<ruby>` status classes (for ruby-wrapped words) and the CSS Custom Highlight API
- * (`CSS.highlights` with per-segment intra-node ranges) for bare text, with zero DOM node mutation.
+ * Updates `ruby.rinneread-known` classes for `Hide Known` furigana in place and
+ * renders solid status-colored Global Vocabulary underlines on Foliate's SVG
+ * `Overlayer` (using intra-node base-text ranges, zero DOM mutation, and full
+ * horizontal + vertical writing-mode support).
  */
 export function applyGlobalVocabHighlights(
   doc: Document,
   segments: TextSegment[],
   markedSpans: MarkedVocabSpan[],
   vocabSource: VocabLookupSource,
-  furiganaMode: FuriganaMode
+  furiganaMode: FuriganaMode,
+  overlayer?: FoliateOverlayer | null,
+  vocabPalette: Record<VocabHighlightKind, VocabHighlightStyle> = VOCAB_HIGHLIGHT_STYLES
 ): void {
   const vocabIndex = ensureVocabIndex(vocabSource)
-  const win = doc.defaultView as (Window & {
-    CSS?: { highlights?: Map<string, unknown> }
-    Highlight?: new (...ranges: AbstractRange[]) => unknown
-  }) | null
 
-  // Mark native/auto <ruby> elements for Known words when hide_known is enabled,
-  // and clear any previous vocabulary highlight classes before repainting.
+  // Mark native/auto <ruby> elements for Known words when hide_known is enabled
   const rubies = doc.body?.querySelectorAll('ruby') ?? []
   for (const ruby of rubies) {
     const isOverride = ruby.getAttribute('data-rinneread-override') === '1'
@@ -871,60 +872,65 @@ export function applyGlobalVocabHighlights(
     } else {
       ruby.classList.remove('rinneread-known')
     }
-    ruby.classList.remove(
-      'rinneread-vocab-learning',
-      'rinneread-vocab-annotated',
-      'rinneread-vocab-new',
-      'rinneread-vocab-hover'
-    )
   }
 
-  const rubyBounds = computeRubyBaseBounds(segments)
-  const learningRanges: Range[] = []
-  const annotatedRanges: Range[] = []
-  const newRanges: Range[] = []
+  if (!overlayer) return
+
+  const buckets: Record<VocabHighlightKind, Range[]> = {
+    new: [],
+    learning: [],
+    annotated: [],
+  }
 
   for (const span of markedSpans) {
-    const kind =
+    const kind: VocabHighlightKind =
       span.vocab.customNote.trim().length > 0
         ? 'annotated'
         : span.vocab.status === 'new'
           ? 'new'
           : 'learning'
 
-    const { nonRubyRanges, coveredRubies } = partitionHighlightTargets(
-      doc,
-      segments,
-      span,
-      rubyBounds
+    const segRanges = offsetsToRanges(doc, segments, span.start, span.end)
+    for (const { range } of segRanges) {
+      buckets[kind].push(range)
+    }
+  }
+
+  for (const kind of ['new', 'learning', 'annotated'] as const) {
+    const key = VOCAB_OVERLAY_KEYS[kind]
+    const ranges = buckets[kind]
+    if (ranges.length === 0) {
+      overlayer.remove(key)
+      continue
+    }
+
+    const rangeSource: FoliateRangeLike = {
+      getClientRects: () => {
+        const out: DOMRect[] = []
+        for (const range of ranges) {
+          if (!range.startContainer.isConnected || !range.endContainer.isConnected) continue
+          try {
+            const list = range.getClientRects?.()
+            if (!list) continue
+            for (const rect of Array.from(list)) {
+              if (rect.width > 0 && rect.height > 0) {
+                out.push(rect)
+              }
+            }
+          } catch {
+            // Ignore detached or mutated ranges
+          }
+        }
+        return out
+      },
+    }
+
+    overlayer.add(key, rangeSource, (rects) =>
+      drawVocabUnderlines(rects, {
+        color: vocabPalette[kind].underlineColor,
+        writingMode: getWritingModeForRanges(doc, ranges),
+      })
     )
-    for (const ruby of coveredRubies) {
-      ruby.classList.add(`rinneread-vocab-${kind}`)
-    }
-
-    if (kind === 'annotated') {
-      annotatedRanges.push(...nonRubyRanges)
-    } else if (kind === 'new') {
-      newRanges.push(...nonRubyRanges)
-    } else {
-      learningRanges.push(...nonRubyRanges)
-    }
-  }
-
-  if (!win?.CSS?.highlights || !win.Highlight) return
-
-  win.CSS.highlights.delete('rinneread-vocab-learning')
-  win.CSS.highlights.delete('rinneread-vocab-annotated')
-  win.CSS.highlights.delete('rinneread-vocab-new')
-
-  if (learningRanges.length > 0) {
-    win.CSS.highlights.set('rinneread-vocab-learning', new win.Highlight(...learningRanges))
-  }
-  if (annotatedRanges.length > 0) {
-    win.CSS.highlights.set('rinneread-vocab-annotated', new win.Highlight(...annotatedRanges))
-  }
-  if (newRanges.length > 0) {
-    win.CSS.highlights.set('rinneread-vocab-new', new win.Highlight(...newRanges))
   }
 }
 

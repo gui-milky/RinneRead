@@ -7,6 +7,14 @@ function escapeCsvCell(value: string): string {
   return value
 }
 
+function formatMarkdownBlockquote(text: string): string {
+  return text
+    .trim()
+    .split(/\r?\n/)
+    .map((line) => `> ${line}`)
+    .join('\n')
+}
+
 export function exportNotesToMarkdown(notes: Note[]): string {
   const nowIso = new Date().toISOString().slice(0, 10)
   const lines: string[] = [
@@ -16,7 +24,7 @@ export function exportNotesToMarkdown(notes: Note[]): string {
     `total_notes: ${notes.length}`,
     '---',
     '',
-    '# Reading Notes (読書ノート)',
+    '# Reading Notes',
     '',
   ]
 
@@ -32,14 +40,11 @@ export function exportNotesToMarkdown(notes: Note[]): string {
   for (const [bookTitle, bookNotes] of byBook) {
     lines.push(`## ${bookTitle}`, '')
     for (const n of bookNotes) {
-      lines.push(`### ${n.highlightText}`)
       if (n.chapterTitle) {
-        lines.push(`*${n.chapterTitle}*`)
+        lines.push(`*${n.chapterTitle}*`, '')
       }
-      lines.push('')
-      // Grey line surrounding sentence as Markdown blockquote
-      if (n.quotedLine.trim()) {
-        lines.push(`> ${n.quotedLine.trim()}`)
+      if (n.highlightText.trim()) {
+        lines.push(formatMarkdownBlockquote(n.highlightText))
         lines.push('')
       }
       if (n.noteBody.trim()) {
@@ -59,9 +64,8 @@ export function exportNotesToMarkdown(notes: Note[]): string {
 
 export function exportNotesToCsv(notes: Note[]): string {
   const header = [
-    'Title (Selected)',
-    'Surrounding Sentence (Grey Line)',
-    'Note',
+    'Saved Passage',
+    'Personal Note',
     'Book',
     'Chapter',
     'Color',
@@ -73,7 +77,6 @@ export function exportNotesToCsv(notes: Note[]): string {
   for (const n of notes) {
     const row = [
       n.highlightText,
-      n.quotedLine,
       n.noteBody,
       n.bookTitle ?? '',
       n.chapterTitle ?? '',
@@ -92,10 +95,9 @@ export function exportNotesToAnkiTsv(notes: Note[]): string {
   const rows = notes.map((n) => {
     const clean = (s: string) => s.replace(/[\t\r\n]+/g, ' ').trim()
     const front = clean(n.highlightText)
-    const sentence = clean(n.quotedLine)
     const note = clean(n.noteBody)
     const tags = ['rinneread', ...n.tags].join(' ')
-    return `${front}\t${note}<br><br><small>${sentence}</small>\t${tags}`
+    return `${front}\t${note}\t${tags}`
   })
   return rows.join('\n')
 }

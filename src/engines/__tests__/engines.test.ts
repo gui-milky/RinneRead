@@ -6,9 +6,13 @@ import {
   normalizeVerticalPunctuation,
 } from '@/engines/jpLtrNormalizer'
 import {
+  VOCAB_OVERLAY_KEYS,
+  VOCAB_UNDERLINE_OFFSET_PX,
+  VOCAB_UNDERLINE_STROKE_PX,
   applyAutoFurigana,
   applyGlobalVocabHighlights,
   buildVocabIndex,
+  drawVocabUnderlines,
   extractChapterTextIndex,
   extractSurroundingSentence,
   findMarkedVocabForToken,
@@ -18,7 +22,6 @@ import {
   isPointInRect,
   offsetsToRanges,
   resolveMarkedVocabSpans,
-  setHoveredVocabHighlight,
 } from '@/engines/highlightLayer'
 import {
   exportBundleToJson,
@@ -61,12 +64,9 @@ describe('JP Vertical-to-Horizontal LTR Normalizer', () => {
     expect(css).toContain('text-combine-upright: none !important')
     expect(css).toContain('margin-block-end: 0.9em !important')
     expect(css).toContain('ruby.rinneread-known rt')
-    expect(css).toContain('::highlight(rinneread-vocab-hover)')
-    expect(css).toContain('rgba(181, 101, 114, 0.22)')
-    expect(css).toContain('::highlight(rinneread-vocab-new)')
-    expect(css).toContain('ruby.rinneread-vocab-learning')
     expect(css).toContain('ruby rt {')
-    expect(css).not.toContain('text-decoration: underline')
+    expect(css).not.toContain('::highlight(rinneread-vocab-')
+    expect(css).not.toContain('rinneread-vocab-hover')
     expect(css).not.toContain('wavy')
 
     const darkCss = buildReaderStylesheet({
@@ -78,9 +78,8 @@ describe('JP Vertical-to-Horizontal LTR Normalizer', () => {
       furiganaMode: 'show',
       paragraphSpacingEm: 0.9,
     })
-    expect(darkCss).toContain('::highlight(rinneread-vocab-hover)')
-    expect(darkCss).toContain('rgba(234, 184, 192, 0.28)')
-    expect(darkCss).not.toContain('text-decoration: underline')
+    expect(darkCss).not.toContain('::highlight(rinneread-vocab-')
+    expect(darkCss).not.toContain('rinneread-vocab-hover')
     expect(darkCss).not.toContain('wavy')
 
     const forcedVerticalCss = buildReaderStylesheet({
@@ -570,76 +569,99 @@ describe('Marked Vocabulary Hover Hit-Testing', () => {
     expect(rubyRanges.map((r) => r.range.toString())).toEqual(['木', '造'])
   })
 
-  it('paints <ruby> words with status classes and bare/okurigana text with CSS.highlights without double-painting', () => {
-    const doc = document.implementation.createHTMLDocument('ch')
-    doc.body.innerHTML =
-      '<p><ruby>木造<rt>もくぞう</rt></ruby>と<ruby data-rinneread-auto="1">珈琲<rt>こーひー</rt></ruby>と<ruby>優<rt>やさ</rt></ruby>しい。</p>'
+  it('draws solid offset SVG underlines in horizontal and vertical-rl modes via Overlayer and clears them when marked known', () => {
+    // Direct geometry check for Horizontal vs Vertical RTL
+    const hGroup = drawVocabUnderlines([new DOMRect(100, 40, 60, 20)], {
+      color: '#B85A6A',
+      writingMode: 'horizontal-tb',
+    })
+    expect(hGroup.getAttribute('fill')).toBe('#B85A6A')
+    const hRect = hGroup.querySelector('rect')!
+    expect(Number(hRect.getAttribute('x'))).toBe(100)
+    expect(Number(hRect.getAttribute('y'))).toBe(60 + VOCAB_UNDERLINE_OFFSET_PX)
+    expect(Number(hRect.getAttribute('width'))).toBe(60)
+    expect(Number(hRect.getAttribute('height'))).toBe(VOCAB_UNDERLINE_STROKE_PX)
 
-    const idx = extractChapterTextIndex(doc)
-    expect(idx.plainText).toBe('木造と珈琲と優しい。')
+    const vGroup = drawVocabUnderlines([new DOMRect(200, 30, 20, 80)], {
+      color: '#A9781A',
+      writingMode: 'vertical-rl',
+    })
+    expect(vGroup.getAttribute('fill')).toBe('#A9781A')
+    const vRect = vGroup.querySelector('rect')!
+    expect(Number(vRect.getAttribute('x'))).toBe(
+      200 - VOCAB_UNDERLINE_OFFSET_PX - VOCAB_UNDERLINE_STROKE_PX
+    )
+    expect(Number(vRect.getAttribute('y'))).toBe(30)
+    expect(Number(vRect.getAttribute('width'))).toBe(VOCAB_UNDERLINE_STROKE_PX)
+    expect(Number(vRect.getAttribute('height'))).toBe(80)
 
-    const vocabMap = new Map<string, GlobalVocab>([
-      ['木造', makeVocab('木造', 'new')],
-      ['珈琲', makeVocab('珈琲', 'learning', 'coffee')],
-      ['優しい', makeVocab('優しい', 'learning')],
-    ])
-    const spans = resolveMarkedVocabSpans(idx.plainText, [], vocabMap)
+    // Full Overlayer integration with <ruby> + okurigana (base text only, never <rt>)
+    const iframe = document.createElement('iframe')
+    document.body.appendChild(iframe)
+    try {
+      const doc = iframe.contentDocument!
+      doc.body.innerHTML =
+        '<p style="writing-mode: vertical-rl"><ruby>木造<rt>もくぞう</rt></ruby>と<ruby data-rinneread-auto="1">珈琲<rt>こーひー</rt></ruby>と<ruby>優<rt>やさ</rt></ruby>しい。</p>'
 
-    const fakeHighlights = new Map<string, { ranges: AbstractRange[]; priority?: number }>()
-    class FakeHighlight {
-      ranges: AbstractRange[]
-      priority?: number
-      constructor(...ranges: AbstractRange[]) {
-        this.ranges = ranges
+      const idx = extractChapterTextIndex(doc)
+      expect(idx.plainText).toBe('木造と珈琲と優しい。')
+
+      const origCreateRange = doc.createRange.bind(doc)
+      doc.createRange = () => {
+        const r = origCreateRange()
+        r.getClientRects = () => [new DOMRect(240, 50, 20, 40)] as unknown as DOMRectList
+        return r
       }
+
+      const vocabMap = new Map<string, GlobalVocab>([
+        ['木造', makeVocab('木造', 'new')],
+        ['珈琲', makeVocab('珈琲', 'learning', 'coffee')],
+        ['優しい', makeVocab('優しい', 'learning')],
+      ])
+      const spans = resolveMarkedVocabSpans(idx.plainText, [], vocabMap)
+
+      const entries = new Map<string, SVGElement>()
+      const mockOverlayer = {
+        add: (
+          key: string,
+          range: { getClientRects(): DOMRectList | DOMRect[] },
+          draw: (rects: DOMRectList | DOMRect[]) => SVGElement
+        ) => {
+          entries.set(key, draw(range.getClientRects()))
+        },
+        remove: (key: string) => {
+          entries.delete(key)
+        },
+        redraw: () => {},
+      }
+
+      applyGlobalVocabHighlights(doc, idx.segments, spans, vocabMap, 'show', mockOverlayer)
+
+      expect(entries.has(VOCAB_OVERLAY_KEYS.new)).toBe(true)
+      expect(entries.has(VOCAB_OVERLAY_KEYS.annotated)).toBe(true)
+      expect(entries.has(VOCAB_OVERLAY_KEYS.learning)).toBe(true)
+      // 優しい spans two base text segments (優 + しい) -> 2 SVG underline rects
+      expect(entries.get(VOCAB_OVERLAY_KEYS.learning)!.querySelectorAll('rect')).toHaveLength(2)
+      // Vertical-rl places underlines to the left of the text column
+      const firstLearningRect = entries.get(VOCAB_OVERLAY_KEYS.learning)!.querySelector('rect')!
+      expect(Number(firstLearningRect.getAttribute('x'))).toBe(
+        240 - VOCAB_UNDERLINE_OFFSET_PX - VOCAB_UNDERLINE_STROKE_PX
+      )
+
+      // Marking words known removes their Overlayer keys and marks <ruby> as known
+      const updatedMap = new Map<string, GlobalVocab>([
+        ['木造', makeVocab('木造', 'known')],
+        ['珈琲', makeVocab('珈琲', 'known')],
+        ['優しい', makeVocab('優しい', 'known')],
+      ])
+      const updatedSpans = resolveMarkedVocabSpans(idx.plainText, [], updatedMap)
+      applyGlobalVocabHighlights(doc, idx.segments, updatedSpans, updatedMap, 'hide_known', mockOverlayer)
+      const rubies = doc.body.querySelectorAll('ruby')
+      expect(rubies[0].classList.contains('rinneread-known')).toBe(true)
+      expect(entries.size).toBe(0)
+    } finally {
+      iframe.remove()
     }
-    const win = doc.defaultView as unknown as {
-      CSS?: { highlights?: unknown }
-      Highlight?: unknown
-    }
-    Object.defineProperty(doc, 'defaultView', {
-      value: {
-        ...win,
-        CSS: { highlights: fakeHighlights },
-        Highlight: FakeHighlight,
-      },
-      configurable: true,
-    })
-
-    applyGlobalVocabHighlights(doc, idx.segments, spans, vocabMap, 'show')
-
-    const rubies = doc.body.querySelectorAll('ruby')
-    expect(rubies[0].classList.contains('rinneread-vocab-new')).toBe(true)
-    expect(rubies[1].classList.contains('rinneread-vocab-annotated')).toBe(true)
-    // Stem <ruby>優</ruby> is fully covered by 優しい, while okurigana しい goes to CSS.highlights
-    expect(rubies[2].classList.contains('rinneread-vocab-learning')).toBe(true)
-
-    const learningHl = fakeHighlights.get('rinneread-vocab-learning')
-    expect(learningHl?.ranges).toHaveLength(1)
-    expect((learningHl?.ranges[0] as Range).toString()).toBe('しい')
-    expect(fakeHighlights.has('rinneread-vocab-new')).toBe(false)
-    expect(fakeHighlights.has('rinneread-vocab-annotated')).toBe(false)
-
-    // Hover highlight applies to <ruby> via class and bare text via CSS.highlights
-    setHoveredVocabHighlight(doc, {
-      ranges: learningHl?.ranges as Range[],
-      rubies: [rubies[2]],
-    })
-    expect(rubies[2].classList.contains('rinneread-vocab-hover')).toBe(true)
-    expect(fakeHighlights.get('rinneread-vocab-hover')?.ranges).toHaveLength(1)
-
-    // Marking words known clears classes cleanly
-    const updatedMap = new Map<string, GlobalVocab>([
-      ['木造', makeVocab('木造', 'known')],
-      ['珈琲', makeVocab('珈琲', 'known')],
-      ['優しい', makeVocab('優しい', 'known')],
-    ])
-    const updatedSpans = resolveMarkedVocabSpans(idx.plainText, [], updatedMap)
-    applyGlobalVocabHighlights(doc, idx.segments, updatedSpans, updatedMap, 'hide_known')
-    expect(rubies[0].classList.contains('rinneread-vocab-new')).toBe(false)
-    expect(rubies[0].classList.contains('rinneread-known')).toBe(true)
-    expect(rubies[2].classList.contains('rinneread-vocab-hover')).toBe(false)
-    expect(fakeHighlights.has('rinneread-vocab-learning')).toBe(false)
   })
 
   it('updates known furigana classes in place for inflected auto-ruby and preserves pinned Name Readings without DOM mutation', () => {
@@ -697,7 +719,6 @@ describe('Marked Vocabulary Hover Hit-Testing', () => {
     const revertedSpans = resolveMarkedVocabSpans(idx.plainText, tokens, revertedIndex)
     applyGlobalVocabHighlights(doc, idx.segments, revertedSpans, revertedIndex, 'hide_known')
     expect(rubiesAfter[2].classList.contains('rinneread-known')).toBe(false)
-    expect(rubiesAfter[2].classList.contains('rinneread-vocab-learning')).toBe(true)
   })
 
   it('detects the transit bridge corridor between a hovered word and DictionaryPopover in horizontal and vertical modes', () => {
@@ -816,22 +837,32 @@ describe('Notes Exporters', () => {
     updatedAt: 1733400000000,
   }
 
-  it('exports Markdown with Title heading and grey-line blockquote', () => {
-    const md = exportNotesToMarkdown([sampleNote])
-    expect(md).toContain('### 木漏れ日')
-    expect(md).toContain('> 窓からの木漏れ日が柔らかく落ちている。')
+  it('exports Markdown with saved passage blockquote and omits surrounding sentence', () => {
+    const multilineNote: Note = {
+      ...sampleNote,
+      highlightText: '一行目の引用。\n二行目の引用。',
+    }
+    const md = exportNotesToMarkdown([sampleNote, multilineNote])
+    expect(md).toContain('# Reading Notes')
+    expect(md).toContain('> 木漏れ日')
+    expect(md).toContain('> 一行目の引用。\n> 二行目の引用。')
+    expect(md).not.toContain('窓からの木漏れ日が柔らかく落ちている。')
     expect(md).toContain('#nature #literary')
   })
 
-  it('exports RFC-4180 escaped CSV with UTF-8 BOM', () => {
+  it('exports RFC-4180 escaped CSV with UTF-8 BOM and no surrounding sentence column', () => {
     const csv = exportNotesToCsv([sampleNote])
     expect(csv.startsWith('\uFEFF')).toBe(true)
+    expect(csv).toContain('Saved Passage,Personal Note,Book,Chapter,Color,Tags,Created At')
+    expect(csv).not.toContain('Surrounding Sentence')
+    expect(csv).not.toContain('窓からの木漏れ日が柔らかく落ちている。')
     expect(csv).toContain('"Sunlight through leaves, ""poetic"""')
   })
 
-  it('exports Anki TSV and lossless JSON bundle', () => {
+  it('exports Anki TSV with saved passage and personal note only, plus lossless JSON bundle', () => {
     const tsv = exportNotesToAnkiTsv([sampleNote])
-    expect(tsv).toContain('木漏れ日\t')
+    expect(tsv).toBe('木漏れ日\tSunlight through leaves, "poetic"\trinneread nature literary')
+    expect(tsv).not.toContain('窓からの木漏れ日が柔らかく落ちている。')
     const json = JSON.parse(exportBundleToJson([sampleNote], []))
     expect(json.notes).toHaveLength(1)
     expect(json.notes[0].highlightText).toBe('木漏れ日')
