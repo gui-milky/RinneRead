@@ -462,13 +462,66 @@ export function findMarkedVocabSpanAtOffset(
   return null
 }
 
+const RENDAKU_INITIAL_MAP: Record<string, readonly string[]> = {
+  か: ['が'],
+  き: ['ぎ'],
+  く: ['ぐ'],
+  け: ['げ'],
+  こ: ['ご'],
+  さ: ['ざ'],
+  し: ['じ'],
+  す: ['ず'],
+  せ: ['ぜ'],
+  そ: ['ぞ'],
+  た: ['だ'],
+  ち: ['ぢ', 'じ'],
+  つ: ['づ', 'ず'],
+  て: ['で'],
+  と: ['ど'],
+  は: ['ば', 'ぱ'],
+  ひ: ['び', 'ぴ'],
+  ふ: ['ぶ', 'ぷ'],
+  へ: ['べ', 'ぺ'],
+  ほ: ['ぼ', 'ぽ'],
+}
+
+function isCompoundNounToken(tok: JpToken): boolean {
+  return tok.pos === '名詞' || tok.pos === 'n' || (tok.pos === 'dict' && tok.surface === tok.lemma)
+}
+
+function isSubTokenReadingCompatible(
+  vocabReading: string,
+  tokenReading: string,
+  position: 'start' | 'middle' | 'end'
+): boolean {
+  const vRead = katakanaToHiragana(vocabReading.trim())
+  const tRead = katakanaToHiragana(tokenReading.trim())
+  if (!vRead || !tRead || hasKanji(vRead) || hasKanji(tRead)) return true
+
+  const candidates = [vRead]
+  if (position !== 'start') {
+    const voiced = RENDAKU_INITIAL_MAP[vRead[0]]
+    if (voiced) {
+      const rest = vRead.slice(1)
+      for (const ch of voiced) {
+        candidates.push(ch + rest)
+      }
+    }
+  }
+
+  if (position === 'start') return candidates.some((c) => tRead.startsWith(c))
+  if (position === 'end') return candidates.some((c) => tRead.endsWith(c))
+  return candidates.some((c) => tRead.includes(c))
+}
+
 /**
  * Resolves all marked Global Vocabulary spans across `plainText` in two passes:
  * 1. Token & contiguous multi-token matches (2..=6 tokens down to 1, supporting conjugated
  *    single morphemes AND Vibrato-split conjugated compounds like `もったいなかった`,
  *    `さりげなく`, `おちついて`, `気が付いた`, `勉強した`).
  * 2. Direct scan across every saved `lemma` and `surfaceForms` (catches author-furigana /
- *    rare / unsegmented / custom-saved words).
+ *    rare / unsegmented / custom-saved words, plus reading-compatible kanji components
+ *    inside unmatched compound-noun tokens like `支度` in `帰り支度`).
  */
 export function resolveMarkedVocabSpans(
   plainText: string,
@@ -559,44 +612,70 @@ export function resolveMarkedVocabSpans(
   }
 
   // Pass 2: Direct scan across every active vocab's lemma and surfaceForms (longest first)
-  const formEntries: Array<{ form: string; vocab: GlobalVocab }> = []
-  const seenForms = new Set<string>()
+  const formGroups = new Map<string, GlobalVocab[]>()
   for (const v of index.allVocab) {
     if (!isVocabActive(v)) continue
     const candidates = [v.lemma, ...(v.surfaceForms ?? [])]
     for (const raw of candidates) {
       const form = raw?.trim()
-      if (!form || seenForms.has(form)) continue
-      seenForms.add(form)
-      formEntries.push({ form, vocab: v })
+      if (!form) continue
+      const list = formGroups.get(form)
+      if (!list) {
+        formGroups.set(form, [v])
+      } else if (!list.some((item) => item.id === v.id)) {
+        list.push(v)
+      }
     }
   }
-  formEntries.sort((a, b) => b.form.length - a.form.length)
+  const formEntries = Array.from(formGroups.entries())
+    .map(([form, vocabs]) => ({ form, vocabs }))
+    .sort((a, b) => b.form.length - a.form.length)
 
-  const isStrictlyInsideLongerToken = (start: number, end: number): boolean => {
-    const tok = findTokenAtOffset(tokens, start)
-    return Boolean(
-      tok && tok.start <= start && tok.end >= end && tok.end - tok.start > end - start
-    )
-  }
-
-  const isExactTokenResolvedInactive = (start: number, end: number): boolean => {
-    const tok = findTokenAtOffset(tokens, start)
-    if (!tok || tok.start !== start || tok.end !== end) return false
+  const isTokenResolvedInactive = (tok: JpToken): boolean => {
     const resolved =
       lookupVocabForForm(index, tok.lemma, tok.reading, false) ??
       lookupVocabForForm(index, tok.surface, tok.reading, false)
     return Boolean(resolved && !isVocabActive(resolved))
   }
 
-  for (const { form, vocab } of formEntries) {
+  for (const { form, vocabs } of formEntries) {
+    const formHasKanji = hasKanji(form)
+    const formCharLen = Array.from(form).length
     let pos = 0
     while (pos <= plainText.length - form.length) {
       const idx = plainText.indexOf(form, pos)
       if (idx === -1) break
       const end = idx + form.length
 
-      if (isStrictlyInsideLongerToken(idx, end) || isExactTokenResolvedInactive(idx, end)) {
+      const tok = findTokenAtOffset(tokens, idx)
+      let matchedVocab: GlobalVocab | null = null
+
+      if (tok && tok.start <= idx && tok.end >= end) {
+        if (isTokenResolvedInactive(tok)) {
+          pos = idx + 1
+          continue
+        }
+
+        const isStrictlyInside = tok.end - tok.start > end - idx
+        if (isStrictlyInside) {
+          if (!isCompoundNounToken(tok) || formCharLen < 2 || !formHasKanji) {
+            pos = idx + 1
+            continue
+          }
+          const position: 'start' | 'middle' | 'end' =
+            idx === tok.start ? 'start' : end === tok.end ? 'end' : 'middle'
+          const compatible = vocabs.filter((v) =>
+            isSubTokenReadingCompatible(v.reading, tok.reading, position)
+          )
+          matchedVocab = pickBestCandidate(compatible, undefined, true)
+        } else {
+          matchedVocab = pickBestCandidate(vocabs, tok.reading, true)
+        }
+      } else {
+        matchedVocab = pickBestCandidate(vocabs, undefined, true)
+      }
+
+      if (!matchedVocab) {
         pos = idx + 1
         continue
       }
@@ -620,7 +699,7 @@ export function resolveMarkedVocabSpans(
         }
       }
 
-      spans.push({ start: idx, end, surface: form, vocab })
+      spans.push({ start: idx, end, surface: form, vocab: matchedVocab })
       pos = end
     }
   }

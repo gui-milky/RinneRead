@@ -819,6 +819,90 @@ describe('Marked Vocabulary Hover Hit-Testing', () => {
     // Only ひとけ (learning) is highlighted; にんき (known) is not
     expect(spans.map((s) => `${s.vocab.reading}@${s.start}-${s.end}`)).toEqual(['ひとけ@0-2'])
   })
+
+  it('highlights kanji sub-words inside unmatched compound-noun tokens (e.g. 支度 in 帰り支度) with rendaku and false-positive guards', () => {
+    const text = '急いで帰り支度をした。支度も大事だ。'
+    const tokens: JpToken[] = [
+      { start: 0, end: 3, surface: '急いで', lemma: '急ぐ', reading: 'いそいで', pos: '動詞', hasKanji: true },
+      { start: 3, end: 7, surface: '帰り支度', lemma: '帰り支度', reading: 'かえりじたく', pos: '名詞', hasKanji: true },
+      { start: 7, end: 8, surface: 'を', lemma: 'を', reading: 'を', pos: '助詞', hasKanji: false },
+      { start: 8, end: 9, surface: 'し', lemma: 'する', reading: 'し', pos: '動詞', hasKanji: false },
+      { start: 9, end: 10, surface: 'た', lemma: 'た', reading: 'た', pos: '助動詞', hasKanji: false },
+      { start: 11, end: 13, surface: '支度', lemma: '支度', reading: 'したく', pos: '名詞', hasKanji: true },
+    ]
+
+    // 1. Only 支度 (new) saved -> underlines 支度 inside 帰り支度 (via rendaku したく -> じたく) and standalone 支度
+    const onlyShitaku = buildVocabIndex([
+      makeVocab('支度', 'new', '', { reading: 'したく' }),
+    ])
+    expect(
+      resolveMarkedVocabSpans(text, tokens, onlyShitaku).map(
+        (s) => `${s.surface}:${s.vocab.lemma}@${s.start}-${s.end}`
+      )
+    ).toEqual(['支度:支度@5-7', '支度:支度@11-13'])
+
+    // 2. Both 支度 (new) and 帰り支度 (new) saved -> full compound 帰り支度 takes precedence
+    const bothActive = buildVocabIndex([
+      makeVocab('支度', 'new', '', { reading: 'したく' }),
+      makeVocab('帰り支度', 'new', '', { reading: 'かえりじたく' }),
+    ])
+    expect(
+      resolveMarkedVocabSpans(text, tokens, bothActive).map(
+        (s) => `${s.surface}:${s.vocab.lemma}@${s.start}-${s.end}`
+      )
+    ).toEqual(['帰り支度:帰り支度@3-7', '支度:支度@11-13'])
+
+    // 3. 帰り支度 marked known -> suppresses 支度 inside 帰り支度, while standalone 支度 still underlines
+    const compoundKnown = buildVocabIndex([
+      makeVocab('支度', 'new', '', { reading: 'したく' }),
+      makeVocab('帰り支度', 'known', '', { reading: 'かえりじたく' }),
+    ])
+    expect(
+      resolveMarkedVocabSpans(text, tokens, compoundKnown).map(
+        (s) => `${s.surface}:${s.vocab.lemma}@${s.start}-${s.end}`
+      )
+    ).toEqual(['支度:支度@11-13'])
+
+    // 4. Both halves (帰り + 支度) saved -> underlined side-by-side without overlap
+    const bothHalves = buildVocabIndex([
+      makeVocab('帰り', 'learning', '', { reading: 'かえり' }),
+      makeVocab('支度', 'new', '', { reading: 'したく' }),
+    ])
+    expect(
+      resolveMarkedVocabSpans(text, tokens, bothHalves).map(
+        (s) => `${s.surface}:${s.vocab.lemma}@${s.start}-${s.end}`
+      )
+    ).toEqual(['帰り:帰り@3-5', '支度:支度@5-7', '支度:支度@11-13'])
+  })
+
+  it('blocks false-positive sub-token matches for non-nouns, kana-only words, and reading/homograph mismatches', () => {
+    const text = '大人しい人が一昨日思い出した。人気者だ。あるいは。'
+    const tokens: JpToken[] = [
+      { start: 0, end: 4, surface: '大人しい', lemma: '大人しい', reading: 'おとなしい', pos: '形容詞', hasKanji: true },
+      { start: 4, end: 5, surface: '人', lemma: '人', reading: 'ひと', pos: '名詞', hasKanji: true },
+      { start: 5, end: 6, surface: 'が', lemma: 'が', reading: 'が', pos: '助詞', hasKanji: false },
+      { start: 6, end: 9, surface: '一昨日', lemma: '一昨日', reading: 'おととい', pos: '名詞', hasKanji: true },
+      { start: 9, end: 13, surface: '思い出し', lemma: '思い出す', reading: 'おもいだし', pos: '動詞', hasKanji: true },
+      { start: 13, end: 14, surface: 'た', lemma: 'た', reading: 'た', pos: '助動詞', hasKanji: false },
+      { start: 15, end: 18, surface: '人気者', lemma: '人気者', reading: 'にんきもの', pos: '名詞', hasKanji: true },
+      { start: 20, end: 24, surface: 'あるいは', lemma: 'あるいは', reading: 'あるいは', pos: '接続詞', hasKanji: false },
+    ]
+
+    const vocabIndex = buildVocabIndex([
+      makeVocab('大人', 'learning', '', { reading: 'おとな' }),
+      makeVocab('昨日', 'learning', '', { reading: 'きのう' }),
+      makeVocab('思い', 'learning', '', { reading: 'おもい' }),
+      makeVocab('人気', 'learning', 'sign of people', { reading: 'ひとけ', updatedAt: 200 }),
+      makeVocab('人気', 'new', 'popularity', { reading: 'にんき', updatedAt: 100 }),
+      makeVocab('ある', 'learning', '', { reading: 'ある' }),
+    ])
+
+    const spans = resolveMarkedVocabSpans(text, tokens, vocabIndex)
+    // Only 人気 (にんき) inside 人気者 (にんきもの) should match; all others are blocked
+    expect(spans.map((s) => `${s.surface}:${s.vocab.reading}@${s.start}-${s.end}`)).toEqual([
+      '人気:にんき@15-17',
+    ])
+  })
 })
 
 describe('Notes Exporters', () => {
