@@ -3,6 +3,7 @@ import { BookOpen, LayoutGrid, List, MoreVertical, Plus, Trash2 } from 'lucide-r
 import { useLibrary } from '@/state/LibraryContext'
 import { useNotes } from '@/state/NotesContext'
 import { useGlobalSearch, useNavigation } from '@/state/NavigationContext'
+import { BookCover } from './BookCover'
 
 type SortKey = 'recent' | 'title' | 'progress'
 type ProgressFilter = 'all' | 'reading' | 'unread'
@@ -222,29 +223,11 @@ export function LibraryView() {
                       borderColor: 'var(--border-subtle)',
                     }}
                   >
-                    {book.coverDataUrl ? (
-                      <img
-                        src={book.coverDataUrl}
-                        alt={book.title}
-                        className="w-full h-full object-cover"
-                      />
-                    ) : (
-                      <div className="w-full h-full p-4 flex flex-col justify-between relative">
-                        <div
-                          className="absolute inset-y-0 left-0 w-2.5"
-                          style={{ backgroundColor: 'var(--accent)' }}
-                        />
-                        <div className="pl-2.5 text-base font-semibold leading-snug line-clamp-4">
-                          {book.title}
-                        </div>
-                        <div
-                          className="pl-2.5 text-[11px] truncate"
-                          style={{ color: 'var(--ink-secondary)' }}
-                        >
-                          {book.author || '著者不明'}
-                        </div>
-                      </div>
-                    )}
+                    <BookCover
+                      coverDataUrl={book.coverDataUrl}
+                      title={book.title}
+                      variant="card"
+                    />
 
                     {/* Minimal bottom progress bar only when started */}
                     {pct > 0 && (
@@ -316,13 +299,11 @@ export function LibraryView() {
                         borderColor: 'var(--border-subtle)',
                       }}
                     >
-                      {book.coverDataUrl && (
-                        <img
-                          src={book.coverDataUrl}
-                          alt={book.title}
-                          className="w-full h-full object-cover"
-                        />
-                      )}
+                      <BookCover
+                        coverDataUrl={book.coverDataUrl}
+                        title={book.title}
+                        variant="thumbnail"
+                      />
                     </div>
                     <div className="min-w-0">
                       <div className="text-sm font-semibold truncate">

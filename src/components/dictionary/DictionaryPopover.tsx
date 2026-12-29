@@ -210,19 +210,13 @@ export function DictionaryPopover({
         left: `${position.left}px`,
         width: `${position.width}px`,
         maxHeight: `${position.maxHeight}px`,
-        backgroundColor: 'var(--bg-surface)',
+        backgroundColor: 'var(--bg-elevated)',
         borderColor: 'var(--border-strong)',
         overscrollBehavior: 'contain',
       }}
     >
       {/* Unified Header */}
-      <div
-        className="shrink-0 px-panel py-3 border-b space-y-field"
-        style={{
-          backgroundColor: 'var(--bg-elevated)',
-          borderColor: 'var(--border-subtle)',
-        }}
-      >
+      <div className="shrink-0 px-panel pt-3 pb-1.5 space-y-field">
         <div className="flex items-start justify-between gap-2">
           <div className="min-w-0 flex-1">
             {activeGroup ? (
@@ -395,7 +389,7 @@ export function DictionaryPopover({
       </div>
 
       {/* Scrollable Combined Definitions Body */}
-      <div className="flex-1 min-h-0 overflow-y-auto px-panel py-3 space-y-group">
+      <div className="flex-1 min-h-0 overflow-y-auto px-panel pt-1.5 pb-3 space-y-group">
         {loading ? (
           <div
             className="py-6 text-center"
@@ -487,7 +481,7 @@ export function DictionaryPopover({
                     className="px-1.5 py-0.5 rounded border"
                     style={{
                       fontSize: `${typography.badgePx}px`,
-                      backgroundColor: 'var(--bg-elevated)',
+                      backgroundColor: 'var(--bg-surface)',
                       borderColor: 'var(--border-subtle)',
                       color: 'var(--ink-tertiary)',
                     }}
@@ -531,7 +525,6 @@ export function DictionaryPopover({
         <div
           className="shrink-0 px-panel py-3 border-t space-y-field"
           style={{
-            backgroundColor: 'var(--bg-elevated)',
             borderColor: 'var(--border-subtle)',
           }}
         >

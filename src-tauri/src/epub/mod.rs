@@ -61,6 +61,57 @@ fn sanitize_cover_mime(raw: &str) -> Option<&'static str> {
     }
 }
 
+/// Validates cover image bytes against their declared MIME type and rejects
+/// SVG wrappers that link external `<image>` files (which browsers block inside `<img>`).
+fn is_valid_cover_payload(mime: &str, bytes: &[u8]) -> bool {
+    match mime {
+        "image/jpeg" => bytes.len() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF,
+        "image/png" => bytes.len() >= 8 && &bytes[..8] == b"\x89PNG\r\n\x1a\n",
+        "image/gif" => bytes.len() >= 6 && (&bytes[..6] == b"GIF87a" || &bytes[..6] == b"GIF89a"),
+        "image/webp" => bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP",
+        "image/bmp" => bytes.len() >= 2 && &bytes[..2] == b"BM",
+        "image/avif" => bytes.len() >= 12 && &bytes[4..8] == b"ftyp",
+        "image/svg+xml" => {
+            let Ok(text) = std::str::from_utf8(bytes) else {
+                return false;
+            };
+            let mut reader = Reader::from_str(text);
+            let mut buf = Vec::new();
+            let mut has_svg_root = false;
+            loop {
+                match reader.read_event_into(&mut buf) {
+                    Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e)) => {
+                        let name = String::from_utf8_lossy(e.name().as_ref()).to_ascii_lowercase();
+                        if name == "svg" || name.ends_with(":svg") {
+                            has_svg_root = true;
+                        } else if name == "image" || name.ends_with(":image") {
+                            for attr in e.attributes().flatten() {
+                                let key = String::from_utf8_lossy(attr.key.as_ref()).to_ascii_lowercase();
+                                if key == "href" || key == "xlink:href" {
+                                    if let Ok(val) = attr.unescape_value() {
+                                        let trimmed = val.trim();
+                                        if !trimmed.is_empty()
+                                            && !trimmed.to_ascii_lowercase().starts_with("data:")
+                                        {
+                                            return false;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Ok(Event::Eof) => break,
+                    Err(_) => return false,
+                    _ => {}
+                }
+                buf.clear();
+            }
+            has_svg_root
+        }
+        _ => false,
+    }
+}
+
 pub fn import_epub_file(src_path: &Path, books_dir: &Path) -> Result<Book, String> {
     let meta = fs::metadata(src_path)
         .map_err(|e| format!("Failed inspecting EPUB file: {e}"))?;
@@ -296,8 +347,12 @@ fn parse_epub_metadata_from_bytes(
                         .map(|(_, _, m)| m.as_str())
                         .unwrap_or("image/jpeg");
                     if let Some(safe_mime) = sanitize_cover_mime(raw_mime) {
-                        cover_data_url =
-                            Some(format!("data:{safe_mime};base64,{}", BASE64.encode(&img_bytes)));
+                        if is_valid_cover_payload(safe_mime, &img_bytes) {
+                            cover_data_url = Some(format!(
+                                "data:{safe_mime};base64,{}",
+                                BASE64.encode(&img_bytes)
+                            ));
+                        }
                     }
                 }
             }
@@ -472,6 +527,23 @@ mod tests {
         assert_eq!(sanitize_cover_mime("image/svg+xml"), Some("image/svg+xml"));
         assert_eq!(sanitize_cover_mime("text/html"), None);
         assert_eq!(sanitize_cover_mime("application/javascript"), None);
+    }
+
+    #[test]
+    fn cover_payload_validation_rejects_corrupt_raster_and_external_svg_refs() {
+        assert!(is_valid_cover_payload("image/jpeg", &[0xFF, 0xD8, 0xFF, 0xE0]));
+        assert!(!is_valid_cover_payload("image/jpeg", b"<html>not an image</html>"));
+        assert!(is_valid_cover_payload("image/png", b"\x89PNG\r\n\x1a\nrest"));
+        assert!(!is_valid_cover_payload("image/png", b"corrupt"));
+
+        let inline_svg = br##"<svg xmlns="http://www.w3.org/2000/svg"><rect width="10" height="10" fill="#fff"/></svg>"##;
+        assert!(is_valid_cover_payload("image/svg+xml", inline_svg));
+
+        let external_ref_svg = br##"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"><image width="600" height="900" xlink:href="images/cover.jpg"/></svg>"##;
+        assert!(!is_valid_cover_payload("image/svg+xml", external_ref_svg));
+
+        let embedded_data_svg = br##"<svg xmlns="http://www.w3.org/2000/svg"><image width="10" height="10" href="data:image/png;base64,iVBORw0KGgo="/></svg>"##;
+        assert!(is_valid_cover_payload("image/svg+xml", embedded_data_svg));
     }
 
     #[test]
